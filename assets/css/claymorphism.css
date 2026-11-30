@@ -1453,6 +1453,7 @@ svg.w-3, svg.h-3 {
   left: auto;
   min-width: 180px;
   width: max-content;
+  max-width: calc(100vw - 24px);
   background: var(--clay-card-bg);
   border-radius: var(--radius-lg);
   box-shadow: var(--clay-card-shadow-lg);
@@ -1600,7 +1601,8 @@ svg.w-3, svg.h-3 {
 .fb-profile-main-info {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: visible;
+  min-width: 0;
   flex: 1;
 }
 
@@ -1609,9 +1611,47 @@ svg.w-3, svg.h-3 {
   font-weight: 700;
   color: #0f172a;
   letter-spacing: -0.2px;
+  text-transform: capitalize;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+/* Top-right Header Profile Pill: Proper Case & Full Name (Zero Ellipsis) */
+.header-owner-trigger,
+.header-resident-trigger {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.header-owner-meta,
+.header-resident-meta {
+  min-width: 0;
+}
+
+.header-owner-name,
+.header-resident-name {
+  width: auto;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
+  text-transform: capitalize;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+@media (max-width: 960px) {
+  .header-owner-name,
+  .header-resident-name {
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    line-height: 1.2;
+  }
 }
 
 /* Subtle Divider */

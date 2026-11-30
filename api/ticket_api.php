@@ -497,7 +497,7 @@ try {
             $query .= " WHERE " . implode(" AND ", $whereClauses);
         }
 
-        $query .= " ORDER BY mt.created_at DESC";
+        $query .= " ORDER BY mt.created_at DESC, mt.id DESC";
 
         $stmt = $pdo->prepare($query);
         $stmt->execute($params);

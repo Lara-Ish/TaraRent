@@ -88,8 +88,10 @@ if (!empty($user['profile_picture'])) {
     }
 }
 
-// Extract first letter of user's first name dynamically for profile icon (circular initial)
+// Extract first letter & Proper Case display name for header profile pill (leave raw $user['name'] unchanged)
 $userFullName = trim((string)($user['name'] ?? 'Tenant'));
+$rawHeaderName = preg_replace('/\s+/', ' ', $userFullName);
+$displayHeaderName = $rawHeaderName !== '' ? mb_convert_case($rawHeaderName, MB_CASE_TITLE, 'UTF-8') : 'Resident';
 $userFirstName = trim(explode(' ', $userFullName)[0]);
 $userInitial = strtoupper(mb_substr($userFirstName, 0, 1, 'UTF-8'));
 if ($userInitial === '') {
@@ -1022,6 +1024,86 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
       cursor: pointer !important;
     }
 
+    /* Top-right Profile Pill: Always Proper Case & Full Name (Zero Ellipsis) */
+    body.tenant-portal-shell .top-nav-bar {
+      grid-template-columns: minmax(0, 1fr) minmax(160px, 420px) auto;
+    }
+    body.tenant-portal-shell .top-nav-right {
+      min-width: 0;
+      max-width: 100%;
+    }
+    body.tenant-portal-shell .header-resident-trigger {
+      width: auto;
+      max-width: none;
+      min-width: 0;
+    }
+    body.tenant-portal-shell .header-resident-meta {
+      min-width: 0;
+    }
+    body.tenant-portal-shell .header-resident-name,
+    body.tenant-portal-shell .fb-profile-name {
+      width: auto;
+      max-width: none !important;
+      overflow: visible !important;
+      text-overflow: clip !important;
+      text-transform: capitalize;
+    }
+    body.tenant-portal-shell .header-resident-name {
+      white-space: nowrap;
+    }
+    body.tenant-portal-shell .fb-profile-name {
+      white-space: normal;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      line-height: 1.25;
+    }
+    @media (max-width: 1120px) {
+      body.tenant-portal-shell .header-resident-name {
+        max-width: none !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        white-space: normal;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+        line-height: 1.2;
+      }
+    }
+    @media (max-width: 640px) {
+      body.tenant-portal-shell .top-nav-bar {
+        grid-template-columns: auto minmax(0, 1fr);
+        height: auto;
+        min-height: 70px;
+      }
+      body.tenant-portal-shell .top-nav-right {
+        gap: 8px;
+        min-width: 0;
+        max-width: 100%;
+      }
+      body.tenant-portal-shell .header-settings-container {
+        min-width: 0;
+        max-width: 100%;
+      }
+      body.tenant-portal-shell .header-resident-trigger {
+        padding: 4px 10px 4px 4px;
+        gap: 7px;
+        max-width: 100%;
+        min-width: 0;
+      }
+      body.tenant-portal-shell .header-resident-meta {
+        display: flex !important;
+        min-width: 0;
+        max-width: 100%;
+      }
+      body.tenant-portal-shell .header-resident-name {
+        font-size: 12.5px;
+        white-space: normal;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+        line-height: 1.2;
+        text-align: left;
+      }
+    }
+
     /* Dropdown sits above buttons and remains interactive */
     .clay-settings-dropdown {
       z-index: 1050 !important;
@@ -1375,13 +1457,13 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             <div class="header-resident-trigger" id="headerProfileTrigger" onclick="toggleSettingsMenu(event)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleSettingsMenu(event);}" role="button" tabindex="0" title="Account &amp; Settings" aria-label="Resident Account Menu">
               <div class="header-avatar-badge" id="headerAvatarBadge">
                 <?php if (!empty($userAvatarUrl)): ?>
-                  <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($user['name'] ?? 'Tenant') ?>" class="header-avatar-img">
+                  <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($displayHeaderName) ?>" class="header-avatar-img">
                 <?php else: ?>
                   <span class="header-avatar-initial"><?= htmlspecialchars($userInitial) ?></span>
                 <?php endif; ?>
               </div>
               <div class="header-resident-meta">
-                <span class="header-resident-name" id="headerUserName"><?= htmlspecialchars($user['name'] ?? 'Resident') ?></span>
+                <span class="header-resident-name" id="headerUserName"><?= htmlspecialchars($displayHeaderName) ?></span>
                 <span class="header-resident-role" style="display: inline-flex; align-items: center; gap: 4px;"><i data-lucide="circle-user" class="w-3.5 h-3.5" aria-hidden="true"></i> Resident</span>
               </div>
             </div>
@@ -1394,13 +1476,13 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                 <div class="fb-profile-main-row" onclick="openProfileView('accountInfo')" style="cursor: pointer;" title="View Account &amp; Profile">
                   <div class="fb-profile-avatar-circle" id="profileDropdownAvatarCircle">
                     <?php if (!empty($userAvatarUrl)): ?>
-                      <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($user['name'] ?? 'Tenant') ?>" id="profileDropdownAvatarImg">
+                      <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($displayHeaderName) ?>" id="profileDropdownAvatarImg">
                     <?php else: ?>
                       <span id="profileDropdownAvatarInitial"><?= htmlspecialchars($userInitial) ?></span>
                     <?php endif; ?>
                   </div>
                   <div class="fb-profile-main-info">
-                    <span class="fb-profile-name" id="profileDropdownName"><?= htmlspecialchars($user['name'] ?? 'Tenant') ?></span>
+                    <span class="fb-profile-name" id="profileDropdownName"><?= htmlspecialchars($displayHeaderName) ?></span>
                   </div>
                 </div>
               </div>
@@ -4620,11 +4702,20 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
     window.switchTenantSection = switchTenantSection;
     window.switchSection = switchTenantSection;
 
+    function formatHeaderProperCase(rawName) {
+      return String(rawName || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .toLowerCase()
+        .replace(/\b\w/g, c => c.toUpperCase());
+    }
+
     // Synchronize user profile information and settings state
     function updateProfileSettingsVisibility(isProfileOpen) {
+      const properName = formatHeaderProperCase(<?= json_encode($displayHeaderName) ?>);
       const nameEl = document.getElementById('headerUserName');
       if (nameEl) {
-        nameEl.textContent = <?= json_encode($user['name'] ?? 'Resident') ?>;
+        nameEl.textContent = properName;
       }
       const profNameEl = document.getElementById('profileFullName');
       if (profNameEl) {
@@ -4632,7 +4723,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
       }
       const dropNameEl = document.getElementById('profileDropdownName');
       if (dropNameEl) {
-        dropNameEl.textContent = <?= json_encode($user['name'] ?? 'Resident') ?>;
+        dropNameEl.textContent = properName;
       }
     }
 

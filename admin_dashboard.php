@@ -55,7 +55,9 @@ if (empty($userAvatarUrl) && !empty($user['live_photo_filename'])) {
     }
 }
 
-// Extract first letter of user's first name dynamically for profile icon
+// Extract first letter & Proper Case display name for header profile pill (leave raw $user['name'] unchanged)
+$rawHeaderName = preg_replace('/\s+/', ' ', trim((string)($user['name'] ?? 'Leah Dimaculangan')));
+$displayHeaderName = $rawHeaderName !== '' ? mb_convert_case($rawHeaderName, MB_CASE_TITLE, 'UTF-8') : 'Leah Dimaculangan';
 $userFirstName = trim(explode(' ', trim($user['name'] ?? 'U'))[0]);
 $userInitial = strtoupper(mb_substr($userFirstName, 0, 1));
 if ($userInitial === '') {
@@ -230,7 +232,7 @@ $tickets = $pdo->query("
     FROM maintenance_tickets mt
     JOIN users u ON mt.tenant_id = u.id
     JOIN units un ON mt.unit_id = un.id
-    ORDER BY mt.created_at DESC
+    ORDER BY mt.created_at DESC, mt.id DESC
 ")->fetchAll();
 
 foreach ($tickets as &$tk) {
@@ -487,6 +489,86 @@ try {
       z-index: 999 !important;
       pointer-events: auto !important;
       cursor: pointer !important;
+    }
+
+    /* Top-right Profile Pill: Always Proper Case & Full Name (Zero Ellipsis) */
+    body.admin-warm-theme .top-nav-bar {
+      grid-template-columns: minmax(0, 1fr) minmax(160px, 420px) auto;
+    }
+    body.admin-warm-theme .top-nav-right {
+      min-width: 0;
+      max-width: 100%;
+    }
+    body.admin-warm-theme .header-owner-trigger {
+      width: auto;
+      max-width: none;
+      min-width: 0;
+    }
+    body.admin-warm-theme .header-owner-meta {
+      min-width: 0;
+    }
+    body.admin-warm-theme .header-owner-name,
+    body.admin-warm-theme .fb-profile-name {
+      width: auto;
+      max-width: none !important;
+      overflow: visible !important;
+      text-overflow: clip !important;
+      text-transform: capitalize;
+    }
+    body.admin-warm-theme .header-owner-name {
+      white-space: nowrap;
+    }
+    body.admin-warm-theme .fb-profile-name {
+      white-space: normal;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      line-height: 1.25;
+    }
+    @media (max-width: 1120px) {
+      body.admin-warm-theme .header-owner-name {
+        max-width: none !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        white-space: normal;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+        line-height: 1.2;
+      }
+    }
+    @media (max-width: 640px) {
+      body.admin-warm-theme .top-nav-bar {
+        grid-template-columns: auto minmax(0, 1fr);
+        height: auto;
+        min-height: 70px;
+      }
+      body.admin-warm-theme .top-nav-right {
+        gap: 8px;
+        min-width: 0;
+        max-width: 100%;
+      }
+      body.admin-warm-theme .header-settings-container {
+        min-width: 0;
+        max-width: 100%;
+      }
+      body.admin-warm-theme .header-owner-trigger {
+        padding: 4px 10px 4px 4px;
+        gap: 7px;
+        max-width: 100%;
+        min-width: 0;
+      }
+      body.admin-warm-theme .header-owner-meta {
+        display: flex !important;
+        min-width: 0;
+        max-width: 100%;
+      }
+      body.admin-warm-theme .header-owner-name {
+        font-size: 12.5px;
+        white-space: normal;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+        line-height: 1.2;
+        text-align: left;
+      }
     }
 
     .clay-settings-dropdown {
@@ -1222,13 +1304,13 @@ try {
             <div class="header-owner-trigger" id="headerProfileTrigger" onclick="toggleSettingsMenu(event)" role="button" tabindex="0" title="Account &amp; Settings" aria-label="Owner Account Menu">
               <div class="header-avatar-badge" id="headerAvatarBadge">
                 <?php if (!empty($userAvatarUrl)): ?>
-                  <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($user['name'] ?? 'Owner') ?>" class="header-avatar-img">
+                  <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($displayHeaderName) ?>" class="header-avatar-img">
                 <?php else: ?>
                   <span class="header-avatar-initial"><?= htmlspecialchars($userInitial) ?></span>
                 <?php endif; ?>
               </div>
               <div class="header-owner-meta">
-                <span class="header-owner-name" id="headerUserName"><?= htmlspecialchars($user['name'] ?? 'Leah Dimaculangan') ?></span>
+                <span class="header-owner-name" id="headerUserName"><?= htmlspecialchars($displayHeaderName) ?></span>
                 <span class="header-owner-role" style="display: inline-flex; align-items: center; gap: 4px;"><i data-lucide="circle-user" class="w-3.5 h-3.5" aria-hidden="true"></i>Owner</span>
               </div>
             </div>
@@ -1239,13 +1321,13 @@ try {
                 <div class="fb-profile-main-row fb-profile-display-only">
                   <div class="fb-profile-avatar-circle">
                     <?php if (!empty($userAvatarUrl)): ?>
-                      <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($user['name'] ?? 'User') ?>">
+                      <img src="<?= $userAvatarUrl ?>" alt="<?= htmlspecialchars($displayHeaderName) ?>">
                     <?php else: ?>
                       <span><?= htmlspecialchars($userInitial) ?></span>
                     <?php endif; ?>
                   </div>
                   <div class="fb-profile-main-info">
-                    <span class="fb-profile-name" id="profileDropdownName"><?= htmlspecialchars($user['name'] ?? 'Leah Dimaculangan') ?></span>
+                    <span class="fb-profile-name" id="profileDropdownName"><?= htmlspecialchars($displayHeaderName) ?></span>
                   </div>
                 </div>
               </div>
@@ -1664,9 +1746,13 @@ try {
             flex-direction: column;
             gap: 16px;
           }
-          #sectionAnalytics .ba-card-collapsible-inner .revenue-chart-stage,
+          #sectionAnalytics .ba-card-collapsible-inner .revenue-chart-stage {
+            flex: 1 0 230px;
+            min-height: 230px;
+          }
           #sectionAnalytics .ba-card-collapsible-inner .ba-chart-box {
-            flex: 1;
+            flex: 1 0 210px;
+            min-height: 210px;
           }
           #sectionAnalytics .ba-card.is-collapsed .ba-card-collapsible {
             flex: 0 0 auto;
@@ -1705,7 +1791,7 @@ try {
           #sectionAnalytics .ba-donut-stage {
             position: relative;
             width: 100%;
-            height: 205px;
+            height: 245px;
           }
           #sectionAnalytics .ba-donut-center {
             position: absolute;
@@ -1716,13 +1802,14 @@ try {
             justify-content: center;
             pointer-events: none;
             text-align: center;
-            padding: 0 24px;
+            padding: 0 40px;
           }
           #sectionAnalytics .ba-donut-center-value {
-            font-size: 18px;
+            font-size: clamp(14px, 1.35vw, 17px);
             font-weight: 900;
             color: #4A3728;
             line-height: 1.15;
+            white-space: nowrap;
           }
           #sectionAnalytics .ba-donut-center-label {
             font-size: 11px;
@@ -1877,7 +1964,9 @@ try {
           #sectionAnalytics .ba-chart-box {
             position: relative;
             width: 100%;
-            height: 225px;
+            height: 210px;
+            min-height: 210px;
+            max-height: 240px;
           }
 
           /* Readable Tables (Risk & Pareto Breakdown) */
@@ -2278,7 +2367,7 @@ try {
                     <div class="ba-aging-pill-meta">0 tenants</div>
                   </div>
                 </div>
-                <div class="ba-chart-box" style="height: 205px;">
+                <div class="ba-chart-box" style="height: 210px; min-height: 210px; max-height: 240px; width: 100%;">
                   <canvas id="chartOverdueAging"></canvas>
                   <div id="baOverdueAgingEmpty" class="ba-chart-empty-overlay">
                     <div class="ba-chart-empty-title">No Overdue Balances</div>
@@ -2323,8 +2412,8 @@ try {
                     <div class="ba-mini-stat-val" id="baMaintenanceTotalRequests">0 Requests</div>
                   </div>
                 </div>
-                <div class="ba-chart-box" style="height: 205px;">
-                  <canvas id="chartMaintenancePareto"></canvas>
+                <div class="ba-chart-box" style="height: 210px; min-height: 210px; max-height: 240px; width: 100%;">
+                  <canvas id="chartMaintenanceCategory"></canvas>
                   <div id="baMaintenanceEmpty" class="ba-chart-empty-overlay">
                     <div class="ba-chart-empty-title">No Maintenance Requests Yet</div>
                     <div class="ba-chart-empty-sub">Submitted repair and maintenance tickets will rank here by request count.</div>
@@ -2367,7 +2456,7 @@ try {
                   </div>
                 </div>
 
-                <div class="ba-chart-box" style="height: 205px;">
+                <div class="ba-chart-box" style="height: 210px; min-height: 210px; max-height: 240px; width: 100%;">
                   <canvas id="chartCashFlowForecast"></canvas>
                 </div>
               </div>
@@ -5403,11 +5492,20 @@ try {
       }
     }
 
+    function formatHeaderProperCase(rawName) {
+      return String(rawName || '')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .toLowerCase()
+        .replace(/\b\w/g, c => c.toUpperCase());
+    }
+
     // Synchronize user profile information and settings state
     function updateProfileSettingsVisibility(isProfileOpen) {
+      const properName = formatHeaderProperCase(<?= json_encode($displayHeaderName) ?>);
       const nameEl = document.getElementById('headerUserName');
       if (nameEl) {
-        nameEl.textContent = <?= json_encode($user['name'] ?? 'Leah Dimaculangan') ?>;
+        nameEl.textContent = properName;
       }
       const profNameEl = document.getElementById('profileFullName');
       if (profNameEl) {
@@ -5415,7 +5513,7 @@ try {
       }
       const dropNameEl = document.getElementById('profileDropdownName');
       if (dropNameEl) {
-        dropNameEl.textContent = <?= json_encode($user['name'] ?? 'Leah Dimaculangan') ?>;
+        dropNameEl.textContent = properName;
       }
     }
 
@@ -8793,7 +8891,17 @@ try {
     // =========================================================================
     // MAINTENANCE TICKETS: FOLDER TABS, UNIFIED VIEW & LIVE BACKEND SYNC
     // =========================================================================
-    window.allTicketsData = <?= json_encode($tickets, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+    function sortTicketsNewestFirst(list) {
+      if (!Array.isArray(list)) return [];
+      return [...list].sort((a, b) => {
+        const aTime = Date.parse(String(a?.created_at || '').replace(' ', 'T')) || 0;
+        const bTime = Date.parse(String(b?.created_at || '').replace(' ', 'T')) || 0;
+        if (bTime !== aTime) return bTime - aTime;
+        return (parseInt(b?.id, 10) || 0) - (parseInt(a?.id, 10) || 0);
+      });
+    }
+
+    window.allTicketsData = sortTicketsNewestFirst(<?= json_encode($tickets, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>);
     let activeTicketTab = 'active';
     let activeBoardStatus = 'All';
     let lastTicketsSnapshot = JSON.stringify(window.allTicketsData || []);
@@ -8973,7 +9081,7 @@ try {
       const catLabel = document.getElementById('kanbanCategoryStateLabel');
       if (catLabel) catLabel.textContent = stateLabelText;
 
-      const statusList = (window.allTicketsData || []).filter(tk => {
+      const statusList = sortTicketsNewestFirst(window.allTicketsData || []).filter(tk => {
         const norm = normalizeTicketStatus(tk.status);
         if (activeBoardStatus === 'All') {
           return norm !== 'Done';
@@ -8993,7 +9101,7 @@ try {
       const completedTbody = document.getElementById('completedTicketsTableBody');
       if (!completedTbody) return;
 
-      const completed = (window.allTicketsData || []).filter(tk => normalizeTicketStatus(tk.status) === 'Done');
+      const completed = sortTicketsNewestFirst(window.allTicketsData || []).filter(tk => normalizeTicketStatus(tk.status) === 'Done');
       if (completed.length === 0) {
         completedTbody.innerHTML = `
           <tr id="emptyCompletedTicketsRow">
@@ -9093,10 +9201,10 @@ try {
         if (!res.ok) return;
         const data = await res.json();
         if (data && data.status === 'success' && Array.isArray(data.tickets)) {
-          const normalized = data.tickets.map(t => ({
+          const normalized = sortTicketsNewestFirst(data.tickets.map(t => ({
             ...t,
             status: normalizeTicketStatus(t.status)
-          }));
+          })));
           const nextSnap = JSON.stringify(normalized);
           if (preserveState && nextSnap === lastTicketsSnapshot) {
             return;
@@ -9106,6 +9214,9 @@ try {
           renderMaintenanceUnifiedView();
           renderCompletedTicketsView();
           syncTicketCounters();
+          if (typeof loadDashboardAnalytics === 'function') {
+            loadDashboardAnalytics();
+          }
         }
       } catch (err) {}
     }
@@ -11329,6 +11440,7 @@ try {
         ctx.font = '700 11px "Plus Jakarta Sans", Inter, system-ui, sans-serif';
         ctx.fillStyle = '#4A3728';
         meta.data.forEach((bar, i) => {
+          if (!bar || !Number.isFinite(bar.x) || !Number.isFinite(bar.y)) return;
           const rawVal = Number(data.datasets[0]?.data?.[i] ?? 0);
           const text = formatter(rawVal, i);
           if (!text) return;
@@ -11460,8 +11572,9 @@ try {
               maintainAspectRatio: false,
               rotation: 0,
               circumference: 360,
-              cutout: '68%',
-              layout: { padding: 6 },
+              cutout: '70%',
+              radius: '96%',
+              layout: { padding: 4 },
               animation: {
                 animateRotate: false,
                 animateScale: true,
@@ -11531,6 +11644,10 @@ try {
       if (baOverdueAgingChartInstance) {
         baOverdueAgingChartInstance.destroy();
         baOverdueAgingChartInstance = null;
+      }
+      if (agingCanvas && typeof window.Chart !== 'undefined' && typeof window.Chart.getChart === 'function') {
+        const leftoverAgingChart = window.Chart.getChart(agingCanvas);
+        if (leftoverAgingChart) leftoverAgingChart.destroy();
       }
       if (totalOverdueAmt <= 0) {
         if (elAgingEmpty) elAgingEmpty.classList.add('is-visible');
@@ -11631,6 +11748,10 @@ try {
         if (baForecastChartInstance) {
           baForecastChartInstance.destroy();
           baForecastChartInstance = null;
+        }
+        if (typeof window.Chart.getChart === 'function') {
+          const leftoverForecastChart = window.Chart.getChart(forecastCanvas);
+          if (leftoverForecastChart) leftoverForecastChart.destroy();
         }
         baForecastChartInstance = new Chart(forecastCanvas, {
           type: 'bar',
@@ -11780,7 +11901,7 @@ try {
       const elMaintTopCat = document.getElementById('baMaintenanceTopCat');
       const elMaintTotalReqs = document.getElementById('baMaintenanceTotalRequests');
       const elMaintEmpty = document.getElementById('baMaintenanceEmpty');
-      const paretoCanvas = document.getElementById('chartMaintenancePareto');
+      const maintCanvas = document.getElementById('chartMaintenanceCategory');
       const maintPalette = ['#4A3728', '#8C6D43', '#B89B72', '#C9B18B', '#D4BD94', '#E8D8B0'];
 
       if (elMaintBadge) elMaintBadge.textContent = `${maintTotalRequests} Request${maintTotalRequests === 1 ? '' : 's'}`;
@@ -11795,12 +11916,16 @@ try {
         baParetoChartInstance.destroy();
         baParetoChartInstance = null;
       }
+      if (maintCanvas && typeof window.Chart !== 'undefined' && typeof window.Chart.getChart === 'function') {
+        const leftoverMaintChart = window.Chart.getChart(maintCanvas);
+        if (leftoverMaintChart) leftoverMaintChart.destroy();
+      }
       if (maintTotalRequests === 0) {
         if (elMaintEmpty) elMaintEmpty.classList.add('is-visible');
       } else {
         if (elMaintEmpty) elMaintEmpty.classList.remove('is-visible');
-        if (paretoCanvas && typeof window.Chart !== 'undefined') {
-          baParetoChartInstance = new Chart(paretoCanvas, {
+        if (maintCanvas && typeof window.Chart !== 'undefined') {
+          baParetoChartInstance = new Chart(maintCanvas, {
             type: 'bar',
             data: {
               labels: maintChartRows.map(r => r.category),
@@ -11809,7 +11934,7 @@ try {
                 data: maintChartRows.map(r => Number(r.ticket_count || 0)),
                 backgroundColor: maintChartRows.map((_, idx) => maintPalette[idx % maintPalette.length]),
                 borderRadius: 8,
-                maxBarThickness: 24
+                maxBarThickness: 26
               }]
             },
             plugins: [baBarValueLabelsPlugin],
@@ -11817,7 +11942,8 @@ try {
               indexAxis: 'y',
               responsive: true,
               maintainAspectRatio: false,
-              layout: { padding: { right: 34 } },
+              animation: { duration: 300 },
+              layout: { padding: { right: 36 } },
               plugins: {
                 legend: { display: false },
                 baBarValueLabels: {
