@@ -78,13 +78,27 @@ class TenantService
         ];
 
         $unsettledItems = [];
+        $maxOverdueDays = 0;
+        $earliestOverdueDueDate = null;
         foreach ($rawItems as $item) {
             $due  = round((float)($item['amount_due'] ?? 0), 2);
             $paid = round((float)($item['amount_paid'] ?? 0), 2);
             $bal  = round(max(0.0, $due - $paid), 2);
-            $st   = (string)($item['status'] ?? 'unpaid');
+            $st   = strtolower(trim((string)($item['status'] ?? 'unpaid')));
             $bc   = $item['billing_cycle'] ?? null;
             $dd   = $item['due_date'] ?? null;
+            $daysLate = self::computeDaysLate($dd);
+
+            $isLateUnpaidItem = in_array($st, ['unpaid', 'overdue', 'rejected', 'pending_setup'], true)
+                || ($st !== 'approved' && $st !== 'pending' && $bal > 0.01);
+            if ($isLateUnpaidItem && $daysLate !== null && $daysLate > 0) {
+                if ($daysLate > $maxOverdueDays) {
+                    $maxOverdueDays = $daysLate;
+                }
+                if (!empty($dd) && ($earliestOverdueDueDate === null || strtotime((string)$dd) < strtotime((string)$earliestOverdueDueDate))) {
+                    $earliestOverdueDueDate = (string)$dd;
+                }
+            }
 
             $unsettledItems[] = [
                 'id'                      => (int)$item['id'],
@@ -102,6 +116,7 @@ class TenantService
                 'status'                  => $st,
                 'status_label'            => $statusLabels[$st] ?? ucfirst(str_replace('_', ' ', $st)),
                 'has_receipt'             => !empty($item['receipt_filename']),
+                'days_late'               => $daysLate,
             ];
         }
 
@@ -119,15 +134,17 @@ class TenantService
         }
 
         return [
-            'is_settled'               => $isSettled,
-            'total_records'            => $totalRecords,
-            'pending_count'            => $pendingCount,
-            'unpaid_count'             => $unpaidCount,
-            'unpaid_balance'           => $unpaidBalance,
-            'unpaid_balance_formatted' => '₱' . number_format($unpaidBalance, 2),
-            'total_amount_due'         => $totalDue,
-            'total_amount_paid'        => $totalPaid,
-            'unsettled_items'          => $unsettledItems,
+            'is_settled'                => $isSettled,
+            'total_records'             => $totalRecords,
+            'pending_count'             => $pendingCount,
+            'unpaid_count'              => $unpaidCount,
+            'unpaid_balance'            => $unpaidBalance,
+            'unpaid_balance_formatted'  => '₱' . number_format($unpaidBalance, 2),
+            'total_amount_due'          => $totalDue,
+            'total_amount_paid'         => $totalPaid,
+            'overdue_days'              => $maxOverdueDays,
+            'earliest_overdue_due_date' => $earliestOverdueDueDate,
+            'unsettled_items'           => $unsettledItems,
             'reasons'                  => $reasons,
             'reason_text'              => !empty($reasons) ? implode(', ', $reasons) : 'All bills and charges are fully settled'
         ];
@@ -732,5 +749,45 @@ class TenantService
             'billing_day' => $billingDay,
             'is_paid_and_advanced' => $isPaidAndAdvanced,
         ];
+    }
+
+    /**
+     * Compute calendar days late (Asia/Manila) comparing $referenceDate (defaults to today) against $dueDate.
+     * Positive => days late, 0 => due today / on time, negative => days remaining before due date.
+     */
+    public static function computeDaysLate(?string $dueDate, ?string $referenceDate = null): ?int
+    {
+        $rawDue = trim((string)($dueDate ?? ''));
+        if ($rawDue === '') {
+            return null;
+        }
+
+        $tz = new DateTimeZone('Asia/Manila');
+        $dueParsed = strtotime($rawDue);
+        if ($dueParsed === false) {
+            return null;
+        }
+        $dueDay = DateTimeImmutable::createFromFormat('!Y-m-d', date('Y-m-d', $dueParsed), $tz);
+        if (!$dueDay) {
+            return null;
+        }
+
+        $rawRef = trim((string)($referenceDate ?? ''));
+        if ($rawRef !== '') {
+            $refParsed = strtotime($rawRef);
+            if ($refParsed === false) {
+                return null;
+            }
+            $refDay = DateTimeImmutable::createFromFormat('!Y-m-d', date('Y-m-d', $refParsed), $tz);
+        } else {
+            $now = self::getManilaNow();
+            $refDay = DateTimeImmutable::createFromFormat('!Y-m-d', $now->format('Y-m-d'), $tz);
+        }
+
+        if (!$refDay) {
+            return null;
+        }
+
+        return (int) floor(($refDay->getTimestamp() - $dueDay->getTimestamp()) / 86400);
     }
 }

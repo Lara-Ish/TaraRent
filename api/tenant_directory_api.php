@@ -216,6 +216,11 @@ try {
                 ORDER BY billing_cycle DESC NULLS LAST, id DESC
             ");
             $pAllStmt->execute([':tid' => $tId]);
+            $settlement = TenantService::checkTenantSettlement($pdo, $tId);
+            $tenant['is_paid_up'] = (bool)($settlement['is_settled'] ?? false);
+            $tenant['overdue_days'] = (int)($settlement['overdue_days'] ?? 0);
+            $tenant['settlement'] = $settlement;
+
             $billingState = TenantService::resolveTenantBillingState($tenant, $pAllStmt->fetchAll(PDO::FETCH_ASSOC));
             $tenant['next_due_date'] = $billingState['next_due_date'];
             $tenant['next_due_date_formatted'] = $billingState['next_due_display'];
@@ -534,6 +539,7 @@ try {
                 'profile_picture'                => $t['profile_picture'] ?: null,
                 'avatar_url'                     => resolveDirectoryAvatarUrl($t['profile_picture'] ?? null),
                 'is_paid_up'                     => $isPaidUp,
+                'overdue_days'                   => (int)($settlement['overdue_days'] ?? 0),
                 'settlement'                     => $settlement
             ];
 
@@ -549,13 +555,18 @@ try {
             if (!empty($unitItem['tenants'])) {
                 $unitItem['is_occupied'] = true;
                 $allSettled = true;
+                $maxUnitOverdueDays = 0;
                 foreach ($unitItem['tenants'] as $occ) {
                     if (empty($occ['is_paid_up'])) {
                         $allSettled = false;
-                        break;
+                    }
+                    $occOverdue = (int)($occ['overdue_days'] ?? 0);
+                    if ($occOverdue > $maxUnitOverdueDays) {
+                        $maxUnitOverdueDays = $occOverdue;
                     }
                 }
                 $unitItem['is_paid_up'] = $allSettled;
+                $unitItem['overdue_days'] = $allSettled ? 0 : $maxUnitOverdueDays;
                 $unitItem['card_state'] = $allSettled ? 'occupied_paid' : 'occupied_unpaid';
             }
         }

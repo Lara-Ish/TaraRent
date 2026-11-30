@@ -169,6 +169,7 @@ foreach ($allTenants as $t) {
     $settlement = TenantService::checkTenantSettlement($pdo, $tId);
     $t['settlement'] = $settlement;
     $t['is_paid_up'] = (bool)($settlement['is_settled'] ?? false);
+    $t['overdue_days'] = (int)($settlement['overdue_days'] ?? 0);
 
     $rawVStatus = strtolower(trim((string)($t['verification_status'] ?? 'unverified')));
     $t['is_verified'] = (filter_var($t['is_verified'] ?? false, FILTER_VALIDATE_BOOLEAN) && $rawVStatus === 'verified') ? 1 : 0;
@@ -206,13 +207,18 @@ foreach ($unitsWithTenants as &$uItem) {
         $activeUnitsCount++;
         $uItem['is_occupied'] = true;
         $allSettled = true;
+        $maxUnitOverdueDays = 0;
         foreach ($uItem['tenants'] as $occ) {
             if (empty($occ['is_paid_up'])) {
                 $allSettled = false;
-                break;
+            }
+            $occOverdue = (int)($occ['overdue_days'] ?? 0);
+            if ($occOverdue > $maxUnitOverdueDays) {
+                $maxUnitOverdueDays = $occOverdue;
             }
         }
         $uItem['is_paid_up'] = $allSettled;
+        $uItem['overdue_days'] = $allSettled ? 0 : $maxUnitOverdueDays;
         $uItem['card_state'] = $allSettled ? 'occupied_paid' : 'occupied_unpaid';
     }
 }
@@ -356,7 +362,7 @@ try {
 
   <!-- Claymorphism Base & Owner Warm Cream/Gold Design System -->
   <link rel="stylesheet" href="assets/css/claymorphism.css?v=20261130d">
-  <link rel="stylesheet" href="assets/css/admin_theme.css?v=20261130d">
+  <link rel="stylesheet" href="assets/css/admin_theme.css?v=20261130e">
 
   <!-- Icons, Charts & Shared Sidebar Controller -->
   <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
@@ -1668,17 +1674,162 @@ try {
             opacity: 0;
             pointer-events: none;
           }
+          #sectionAnalytics .ba-card-head > div:first-child {
+            min-width: 0;
+            flex: 1;
+          }
           #sectionAnalytics .ba-card-title {
             margin: 0;
             font-size: 17px;
             font-weight: 800;
             color: #4A3728;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
           }
           #sectionAnalytics .ba-card-sub {
             margin: 3px 0 0 0;
             font-size: 12.5px;
             font-weight: 500;
             color: #8C6D43;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          @media (max-width: 640px) {
+            #sectionAnalytics .ba-card-title,
+            #sectionAnalytics .ba-card-sub {
+              white-space: normal;
+            }
+          }
+          #sectionAnalytics .ba-donut-stage {
+            position: relative;
+            width: 100%;
+            height: 205px;
+          }
+          #sectionAnalytics .ba-donut-center {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            pointer-events: none;
+            text-align: center;
+            padding: 0 24px;
+          }
+          #sectionAnalytics .ba-donut-center-value {
+            font-size: 18px;
+            font-weight: 900;
+            color: #4A3728;
+            line-height: 1.15;
+          }
+          #sectionAnalytics .ba-donut-center-label {
+            font-size: 11px;
+            font-weight: 700;
+            color: #8C6D43;
+            margin-top: 2px;
+          }
+          #sectionAnalytics .ba-method-legend-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            justify-content: center;
+          }
+          #sectionAnalytics .ba-method-legend-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 10px;
+            border-radius: 9999px;
+            background: rgba(245, 240, 230, 0.92);
+            border: 1px solid rgba(140, 109, 67, 0.24);
+            font-size: 11.5px;
+            font-weight: 700;
+            color: #4A3728;
+          }
+          #sectionAnalytics .ba-method-swatch {
+            width: 9px;
+            height: 9px;
+            border-radius: 9999px;
+            flex-shrink: 0;
+          }
+          #sectionAnalytics .ba-aging-pills {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 8px;
+          }
+          @media (max-width: 640px) {
+            #sectionAnalytics .ba-aging-pills {
+              grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+          }
+          #sectionAnalytics .ba-aging-pill {
+            background: rgba(245, 240, 230, 0.88);
+            border: 1px solid rgba(140, 109, 67, 0.22);
+            border-radius: 12px;
+            padding: 8px 9px;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+          }
+          #sectionAnalytics .ba-aging-pill.tier-minor {
+            border-left: 3px solid #F59E0B;
+          }
+          #sectionAnalytics .ba-aging-pill.tier-moderate {
+            border-left: 3px solid #EA580C;
+          }
+          #sectionAnalytics .ba-aging-pill.tier-serious {
+            border-left: 3px solid #E11D48;
+          }
+          #sectionAnalytics .ba-aging-pill.tier-critical {
+            border-left: 3px solid #991B1B;
+          }
+          #sectionAnalytics .ba-aging-pill-label {
+            font-size: 10.5px;
+            font-weight: 800;
+            color: #8C6D43;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          #sectionAnalytics .ba-aging-pill-val {
+            font-size: 12.5px;
+            font-weight: 800;
+            color: #4A3728;
+            line-height: 1.15;
+          }
+          #sectionAnalytics .ba-aging-pill-meta {
+            font-size: 10.5px;
+            font-weight: 600;
+            color: #8C6D43;
+          }
+          #sectionAnalytics .ba-chart-empty-overlay {
+            position: absolute;
+            inset: 0;
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 16px;
+            background: rgba(255, 253, 249, 0.88);
+            border-radius: 14px;
+            border: 1px dashed rgba(140, 109, 67, 0.35);
+          }
+          #sectionAnalytics .ba-chart-empty-overlay.is-visible {
+            display: flex;
+          }
+          #sectionAnalytics .ba-chart-empty-title {
+            font-size: 13.5px;
+            font-weight: 800;
+            color: #4A3728;
+          }
+          #sectionAnalytics .ba-chart-empty-sub {
+            font-size: 12px;
+            color: #8C6D43;
+            margin-top: 3px;
+            max-width: 280px;
           }
 
           /* Forecast Hero Strip */
@@ -1874,8 +2025,68 @@ try {
               grid-template-columns: repeat(2, minmax(0, 1fr));
             }
           }
+          @media (max-width: 768px) {
+            #sectionAnalytics .ba-unified-kpi-grid {
+              grid-template-columns: repeat(2, minmax(0, 1fr));
+              gap: 10px;
+              margin-bottom: 20px;
+            }
+            #sectionAnalytics .ba-unified-kpi-grid .kpi-card {
+              min-height: 92px;
+              padding: 12px 12px;
+              border-radius: 14px;
+              align-items: center;
+              text-align: center;
+              justify-content: space-between;
+              gap: 6px;
+            }
+            #sectionAnalytics .ba-unified-kpi-grid .kpi-card > div:last-child {
+              width: 100%;
+              display: flex;
+              flex-direction: column;
+              align-items: center;
+            }
+            #sectionAnalytics .ba-unified-kpi-grid .kpi-card-top-row {
+              flex-direction: column;
+              align-items: center;
+              justify-content: center;
+              gap: 4px;
+              margin-bottom: 2px;
+            }
+            #sectionAnalytics .ba-unified-kpi-grid .kpi-label {
+              font-size: 10px;
+              line-height: 1.2;
+              text-align: center;
+            }
+            #sectionAnalytics .ba-unified-kpi-grid .kpi-pill-tag {
+              font-size: 9px;
+              padding: 2px 7px;
+              max-width: 100%;
+              white-space: nowrap;
+              overflow: hidden;
+              text-overflow: ellipsis;
+            }
+            #sectionAnalytics .ba-unified-kpi-grid .kpi-value {
+              font-size: clamp(1rem, 4.1vw, 1.3rem);
+              line-height: 1.15;
+              margin-bottom: 2px;
+              text-align: center;
+              word-break: normal;
+              overflow-wrap: anywhere;
+            }
+            #sectionAnalytics .ba-unified-kpi-grid .kpi-subtitle {
+              margin-top: 2px;
+              font-size: 9.8px;
+              line-height: 1.25;
+              justify-content: center;
+              text-align: center;
+              display: -webkit-box;
+              -webkit-line-clamp: 2;
+              -webkit-box-orient: vertical;
+              overflow: hidden;
+            }
+          }
           @media (max-width: 640px) {
-            #sectionAnalytics .ba-unified-kpi-grid,
             #sectionAnalytics .ba-descriptive-grid,
             #sectionAnalytics .ba-forecast-breakdown {
               grid-template-columns: 1fr;
@@ -1984,22 +2195,23 @@ try {
           </div>
         </div>
 
-        <!-- 2. MIDDLE: ROW 1 CHARTS: MONTHLY RENT TIMELINE & NEXT-MONTH PROJECTION -->
+        <!-- 2. MIDDLE: BALANCED 2x2 BUSINESS ANALYTICS GRID -->
+        <!-- ANALYTICS GRID ROW 1: PAYMENT METHOD BREAKDOWN & OVERDUE AGING -->
         <div class="ba-two-col-grid">
-          <!-- Monthly Rent Overview Chart -->
-          <div class="ba-card" id="baCardMonthlyRent">
+          <!-- 1. Payment Method Breakdown (Donut Graph) -->
+          <div class="ba-card" id="baCardPaymentMethods">
             <div class="ba-card-head">
               <div>
-                <h2 class="ba-card-title">Monthly Rent Overview</h2>
-                <p class="ba-card-sub">Expected vs. paid rent per month</p>
+                <h2 class="ba-card-title">Payment Method Breakdown</h2>
+                <p class="ba-card-sub">Verified payment share across collection methods</p>
               </div>
               <div class="ba-card-head-actions">
-                <span class="widget-badge">Monthly Timeline</span>
+                <span class="widget-badge" id="baPaymentMethodsCountBadge">0 Verified</span>
                 <button type="button"
                         class="ba-chart-toggle-btn"
                         onclick="toggleDashboardChartCard(this)"
                         title="Show/Hide Graph"
-                        aria-label="Show or hide Monthly Rent Overview graph"
+                        aria-label="Show or hide Payment Method Breakdown graph"
                         aria-expanded="true">
                   <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
                 </button>
@@ -2007,26 +2219,127 @@ try {
             </div>
             <div class="ba-card-collapsible">
               <div class="ba-card-collapsible-inner">
-                <div class="revenue-chart-stage" style="height: 255px; min-height: 230px;">
-                  <canvas id="chartCollectionEfficiency"></canvas>
-                  <div id="revenueChartEmptyState" class="chart-empty-overlay">
-                    <i data-lucide="bar-chart-3" style="width: 34px; height: 34px; color: var(--tr-golden-brown); margin-bottom: 10px;"></i>
-                    <div style="font-size: 14.5px; font-weight: 800; color: var(--tr-dark-brown);">No Monthly Rent Records Yet</div>
-                    <p style="font-size: 12.5px; color: var(--tr-text-muted); margin-top: 4px; max-width: 340px;">
-                      Once rent bills are created or tenants submit payments, your monthly rent summary will appear here.
-                    </p>
+                <div class="ba-donut-stage">
+                  <canvas id="chartPaymentMethods"></canvas>
+                  <div class="ba-donut-center" id="baPaymentMethodsCenter">
+                    <div class="ba-donut-center-value" id="baPaymentMethodsCenterValue">₱0.00</div>
+                    <div class="ba-donut-center-label" id="baPaymentMethodsCenterLabel">0 Payments</div>
+                  </div>
+                  <div id="baPaymentMethodsEmpty" class="ba-chart-empty-overlay">
+                    <div class="ba-chart-empty-title">No Verified Payments Yet</div>
+                    <div class="ba-chart-empty-sub">Approved GCash, Maya, Cash, and Bank Transfer payments will appear here.</div>
+                  </div>
+                </div>
+                <div class="ba-method-legend-list" id="baPaymentMethodsLegend"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. Overdue Aging Analysis -->
+          <div class="ba-card" id="baCardOverdueAging">
+            <div class="ba-card-head">
+              <div>
+                <h2 class="ba-card-title">Overdue Aging Analysis</h2>
+                <p class="ba-card-sub">Unpaid rent balances grouped by days past due</p>
+              </div>
+              <div class="ba-card-head-actions">
+                <span class="widget-badge" id="baOverdueAgingBadge">₱0.00 Overdue</span>
+                <button type="button"
+                        class="ba-chart-toggle-btn"
+                        onclick="toggleDashboardChartCard(this)"
+                        title="Show/Hide Graph"
+                        aria-label="Show or hide Overdue Aging Analysis graph"
+                        aria-expanded="true">
+                  <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
+                </button>
+              </div>
+            </div>
+            <div class="ba-card-collapsible">
+              <div class="ba-card-collapsible-inner">
+                <div class="ba-aging-pills" id="baOverdueAgingPills">
+                  <div class="ba-aging-pill tier-minor">
+                    <div class="ba-aging-pill-label">1–7 Days Late</div>
+                    <div class="ba-aging-pill-val">₱0.00</div>
+                    <div class="ba-aging-pill-meta">0 tenants</div>
+                  </div>
+                  <div class="ba-aging-pill tier-moderate">
+                    <div class="ba-aging-pill-label">8–14 Days Late</div>
+                    <div class="ba-aging-pill-val">₱0.00</div>
+                    <div class="ba-aging-pill-meta">0 tenants</div>
+                  </div>
+                  <div class="ba-aging-pill tier-serious">
+                    <div class="ba-aging-pill-label">15–30 Days Late</div>
+                    <div class="ba-aging-pill-val">₱0.00</div>
+                    <div class="ba-aging-pill-meta">0 tenants</div>
+                  </div>
+                  <div class="ba-aging-pill tier-critical">
+                    <div class="ba-aging-pill-label">30+ Days Late</div>
+                    <div class="ba-aging-pill-val">₱0.00</div>
+                    <div class="ba-aging-pill-meta">0 tenants</div>
+                  </div>
+                </div>
+                <div class="ba-chart-box" style="height: 205px;">
+                  <canvas id="chartOverdueAging"></canvas>
+                  <div id="baOverdueAgingEmpty" class="ba-chart-empty-overlay">
+                    <div class="ba-chart-empty-title">No Overdue Balances</div>
+                    <div class="ba-chart-empty-sub">All active rent bills are settled or within their grace period.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ANALYTICS GRID ROW 2: MAINTENANCE REQUESTS BY CATEGORY & NEXT-MONTH CASH FLOW -->
+        <div class="ba-two-col-grid">
+          <!-- 3. Maintenance Requests by Category (Sorted Horizontal Bar Chart) -->
+          <div class="ba-card" id="baCardMaintenancePareto">
+            <div class="ba-card-head">
+              <div>
+                <h2 class="ba-card-title">Maintenance by Category</h2>
+                <p class="ba-card-sub">Request volume sorted highest to lowest</p>
+              </div>
+              <div class="ba-card-head-actions">
+                <span class="widget-badge" id="baMaintenanceTotalBadge">Request Volume</span>
+                <button type="button"
+                        class="ba-chart-toggle-btn"
+                        onclick="toggleDashboardChartCard(this)"
+                        title="Show/Hide Graph"
+                        aria-label="Show or hide Maintenance by Category graph"
+                        aria-expanded="true">
+                  <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
+                </button>
+              </div>
+            </div>
+            <div class="ba-card-collapsible">
+              <div class="ba-card-collapsible-inner">
+                <div class="ba-forecast-breakdown">
+                  <div class="ba-mini-stat">
+                    <div class="ba-mini-stat-label">Most Frequent Issue</div>
+                    <div class="ba-mini-stat-val" id="baMaintenanceTopCat">No Requests Yet</div>
+                  </div>
+                  <div class="ba-mini-stat">
+                    <div class="ba-mini-stat-label">Total Logged Requests</div>
+                    <div class="ba-mini-stat-val" id="baMaintenanceTotalRequests">0 Requests</div>
+                  </div>
+                </div>
+                <div class="ba-chart-box" style="height: 205px;">
+                  <canvas id="chartMaintenancePareto"></canvas>
+                  <div id="baMaintenanceEmpty" class="ba-chart-empty-overlay">
+                    <div class="ba-chart-empty-title">No Maintenance Requests Yet</div>
+                    <div class="ba-chart-empty-sub">Submitted repair and maintenance tickets will rank here by request count.</div>
                   </div>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- Next-Month Cash Flow Forecast Chart -->
+          <!-- 4. Next-Month Cash Flow Forecast Bar Chart -->
           <div class="ba-card" id="baCardCashFlowForecast">
             <div class="ba-card-head">
               <div>
                 <h2 class="ba-card-title">Next-Month Cash Flow</h2>
-                <p class="ba-card-sub">Expected inflow vs. full capacity</p>
+                <p class="ba-card-sub">Expected base rent, projected collection &amp; add-ons</p>
               </div>
               <div class="ba-card-head-actions">
                 <span class="widget-badge" id="baForecastMonthBadge">Projection</span>
@@ -2034,7 +2347,7 @@ try {
                         class="ba-chart-toggle-btn"
                         onclick="toggleDashboardChartCard(this)"
                         title="Show/Hide Graph"
-                        aria-label="Show or hide Next-Month Cash Flow Scenarios graph"
+                        aria-label="Show or hide Next-Month Cash Flow graph"
                         aria-expanded="true">
                   <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
                 </button>
@@ -2045,17 +2358,52 @@ try {
               <div class="ba-card-collapsible-inner">
                 <div class="ba-forecast-breakdown">
                   <div class="ba-mini-stat">
-                    <div class="ba-mini-stat-label">Occupied Unit Rent</div>
-                    <div class="ba-mini-stat-val" id="baForecastRent">₱0.00</div>
+                    <div class="ba-mini-stat-label">Total Projected Inflow</div>
+                    <div class="ba-mini-stat-val" id="baForecastProjectedTotal">₱0.00</div>
                   </div>
                   <div class="ba-mini-stat">
-                    <div class="ba-mini-stat-label">Extra Capacity (Vacant)</div>
-                    <div class="ba-mini-stat-val" id="baForecastVacancy">+₱0.00</div>
+                    <div class="ba-mini-stat-label">Occupied Base + Add-ons</div>
+                    <div class="ba-mini-stat-val" id="baForecastRent">₱0.00</div>
                   </div>
                 </div>
 
-                <div class="ba-chart-box" style="height: 190px;">
+                <div class="ba-chart-box" style="height: 205px;">
                   <canvas id="chartCashFlowForecast"></canvas>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- MONTHLY RENT TIMELINE (FULL-WIDTH COLLAPSIBLE OVERVIEW) -->
+        <div class="ba-card" id="baCardMonthlyRent" style="margin-bottom: 24px;">
+          <div class="ba-card-head">
+            <div>
+              <h2 class="ba-card-title">Monthly Rent Overview</h2>
+              <p class="ba-card-sub">Expected vs. paid rent per month</p>
+            </div>
+            <div class="ba-card-head-actions">
+              <span class="widget-badge">Monthly Timeline</span>
+              <button type="button"
+                      class="ba-chart-toggle-btn"
+                      onclick="toggleDashboardChartCard(this)"
+                      title="Show/Hide Graph"
+                      aria-label="Show or hide Monthly Rent Overview graph"
+                      aria-expanded="true">
+                <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
+              </button>
+            </div>
+          </div>
+          <div class="ba-card-collapsible">
+            <div class="ba-card-collapsible-inner">
+              <div class="revenue-chart-stage" style="height: 255px; min-height: 230px;">
+                <canvas id="chartCollectionEfficiency"></canvas>
+                <div id="revenueChartEmptyState" class="chart-empty-overlay">
+                  <i data-lucide="bar-chart-3" style="width: 34px; height: 34px; color: var(--tr-golden-brown); margin-bottom: 10px;"></i>
+                  <div style="font-size: 14.5px; font-weight: 800; color: var(--tr-dark-brown);">No Monthly Rent Records Yet</div>
+                  <p style="font-size: 12.5px; color: var(--tr-text-muted); margin-top: 4px; max-width: 340px;">
+                    Once rent bills are created or tenants submit payments, your monthly rent summary will appear here.
+                  </p>
                 </div>
               </div>
             </div>
@@ -2117,34 +2465,6 @@ try {
                   <tr><td colspan="5" style="text-align:center;color:#8C6D43;padding:24px;">Loading unit summary...</td></tr>
                 </tbody>
               </table>
-            </div>
-          </div>
-        </div>
-
-        <!-- ROW 3 DIAGNOSTIC CHART: MAINTENANCE REQUESTS BY CATEGORY (CHART ONLY — NO DUPLICATE TABLE) -->
-        <div class="ba-card" id="baCardMaintenancePareto" style="margin-bottom: 26px;">
-          <div class="ba-card-head">
-            <div>
-              <h2 class="ba-card-title">Maintenance Requests by Category</h2>
-              <p class="ba-card-sub">Request volume and share across categories</p>
-            </div>
-            <div class="ba-card-head-actions">
-              <span class="widget-badge">Request Volume</span>
-              <button type="button"
-                      class="ba-chart-toggle-btn"
-                      onclick="toggleDashboardChartCard(this)"
-                      title="Show/Hide Graph"
-                      aria-label="Show or hide Maintenance Requests by Category graph"
-                      aria-expanded="true">
-                <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
-              </button>
-            </div>
-          </div>
-          <div class="ba-card-collapsible">
-            <div class="ba-card-collapsible-inner">
-              <div class="ba-chart-box" style="height: 230px;">
-                <canvas id="chartMaintenancePareto"></canvas>
-              </div>
             </div>
           </div>
         </div>
@@ -2218,6 +2538,7 @@ try {
                   $isOccupied = !empty($u['tenants']);
                   $primaryTenant = $isOccupied ? $u['tenants'][0] : null;
                   $isPaidUp = $isOccupied ? !empty($u['is_paid_up']) : false;
+                  $unitOverdueDays = $isOccupied ? (int)($u['overdue_days'] ?? ($primaryTenant['overdue_days'] ?? 0)) : 0;
                   $cardClass = $isOccupied ? 'unit-dir-card--occupied' : 'unit-dir-card--available';
                   $pillClass = !$isOccupied
                     ? 'unit-dir-status-pill--available'
@@ -2274,7 +2595,22 @@ try {
                       <div class="unit-dir-divider"></div>
                     <?php endif; ?>
 
-                    <div class="unit-dir-footer">
+                    <div class="unit-dir-footer" <?= $isOccupied ? 'style="justify-content: space-between; gap: 8px; flex-wrap: wrap;"' : '' ?>>
+                      <?php if ($isOccupied): ?>
+                        <?php if (!$isPaidUp && $unitOverdueDays > 0): ?>
+                          <span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">
+                            Overdue (<?= $unitOverdueDays ?> <?= $unitOverdueDays === 1 ? 'day' : 'days' ?> late)
+                          </span>
+                        <?php elseif ($isPaidUp): ?>
+                          <span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">
+                            Paid On Time
+                          </span>
+                        <?php else: ?>
+                          <span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">
+                            Up to Date
+                          </span>
+                        <?php endif; ?>
+                      <?php endif; ?>
                       <span class="unit-dir-status-pill <?= $pillClass ?>" id="unit-folder-badge-<?= $uId ?>"><?= $pillText ?></span>
                     </div>
                   </article>
@@ -2750,6 +3086,8 @@ try {
                           }
                         }
                         $cycleHint = !empty($pending['billing_cycle']) ? date('M Y', strtotime($pending['billing_cycle'])) : '';
+                        $pendingSubRaw = !empty($pending['payment_date']) ? (string)$pending['payment_date'] : (string)($pending['created_at'] ?? '');
+                        $pendingDaysLate = TenantService::computeDaysLate($pending['due_date'] ?? null, $pendingSubRaw);
                       ?>
                       <tr class="clickable-payment-row pending-verification-row"
                           id="pending-row-<?= $pending['id'] ?>"
@@ -2791,6 +3129,19 @@ try {
                           <span class="clay-badge" style="background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.35); font-weight: 800; font-size: 11.5px; padding: 4px 12px; border-radius: 9999px; display: inline-block;">
                             Pending
                           </span>
+                          <?php if ($pendingDaysLate !== null): ?>
+                            <div style="margin-top: 5px;">
+                              <?php if ($pendingDaysLate > 0): ?>
+                                <span class="clay-badge" style="background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-weight: 800; font-size: 10.5px; padding: 3px 9px; border-radius: 9999px; display: inline-block;">
+                                  Submitted <?= (int)$pendingDaysLate ?> <?= (int)$pendingDaysLate === 1 ? 'day' : 'days' ?> late
+                                </span>
+                              <?php else: ?>
+                                <span class="clay-badge" style="background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-weight: 800; font-size: 10.5px; padding: 3px 9px; border-radius: 9999px; display: inline-block;">
+                                  Submitted On Time
+                                </span>
+                              <?php endif; ?>
+                            </div>
+                          <?php endif; ?>
                         </td>
                       </tr>
                       <?php endforeach; ?>
@@ -3335,6 +3686,7 @@ try {
           <div>
             <span style="color: var(--text-muted); font-size: 11px; font-weight: 700; text-transform: uppercase;">Payment / Submission Date:</span>
             <div id="pdPaymentDate" style="font-weight: 800; color: #0f172a; margin-top: 2px;">-</div>
+            <div id="pdSubmissionTimelinessWrap" style="margin-top: 5px;"></div>
           </div>
           <div style="grid-column: 1 / -1;">
             <span style="color: var(--text-muted); font-size: 11px; font-weight: 700; text-transform: uppercase;">Payment Reference Number:</span>
@@ -4085,12 +4437,18 @@ try {
             BILLING INFORMATION
           </div>
           <div class="td-clay-card td-billing-content">
-            <!-- Top Row: Payment Status & Deposit Status -->
+            <!-- Top Row: Payment Status, Standing & Deposit Status -->
             <div class="td-billing-status-group">
               <div class="td-billing-status-row">
                 <span style="font-size: 12.5px; font-weight: 800; color: #3A2C1D; text-transform: uppercase;">PAYMENT STATUS:</span>
                 <span id="tdModalPaymentStatusBadge" class="td-badge-pill td-badge-success">
                   PAID
+                </span>
+              </div>
+              <div class="td-billing-status-row">
+                <span style="font-size: 12.5px; font-weight: 800; color: #3A2C1D; text-transform: uppercase;">STANDING:</span>
+                <span id="tdModalLateStatusBadge" class="td-badge-pill td-badge-success">
+                  UP TO DATE
                 </span>
               </div>
               <div class="td-billing-status-row">
@@ -5512,6 +5870,26 @@ try {
       return '';
     }
 
+    const SERVER_MANILA_TODAY = <?= json_encode(TenantService::getManilaNow()->format('Y-m-d')) ?>;
+
+    function computeDaysLateClient(dueDateStr, refDateStr = SERVER_MANILA_TODAY) {
+      const parseYmd = (raw) => {
+        const s = String(raw || '').trim();
+        if (!s) return null;
+        const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (m) {
+          return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+        }
+        const d = new Date(s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s);
+        if (Number.isNaN(d.getTime())) return null;
+        return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+      };
+      const dueUtc = parseYmd(dueDateStr);
+      const refUtc = parseYmd(refDateStr || SERVER_MANILA_TODAY);
+      if (dueUtc === null || refUtc === null) return null;
+      return Math.floor((refUtc - dueUtc) / 86400000);
+    }
+
     function renderDirectoryUnitsGrid(units = window.directoryUnitsData) {
       const gridEl = document.getElementById('directoryUnitsGrid');
       const counterEl = document.getElementById('directoryActiveUnitsCounter');
@@ -5534,6 +5912,14 @@ try {
         const isOccupied = tenants.length > 0;
         const primary = isOccupied ? tenants[0] : null;
         const isPaidUp = isOccupied ? !!(typeof u.is_paid_up === 'boolean' ? u.is_paid_up : (primary && primary.is_paid_up)) : false;
+        const unitOverdueDays = isOccupied ? parseInt(u.overdue_days ?? (primary ? primary.overdue_days : 0) ?? 0, 10) || 0 : 0;
+        const standingPillHtml = !isOccupied
+          ? ''
+          : (!isPaidUp && unitOverdueDays > 0
+            ? `<span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">Overdue (${unitOverdueDays} ${unitOverdueDays === 1 ? 'day' : 'days'} late)</span>`
+            : (isPaidUp
+              ? `<span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">Paid On Time</span>`
+              : `<span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">Up to Date</span>`));
         const cardClass = isOccupied ? 'unit-dir-card--occupied' : 'unit-dir-card--available';
         const pillClass = !isOccupied
           ? 'unit-dir-status-pill--available'
@@ -5579,7 +5965,8 @@ try {
               ` : ''}
             </div>
             ${isOccupied ? '<div class="unit-dir-divider"></div>' : ''}
-            <div class="unit-dir-footer">
+            <div class="unit-dir-footer" ${isOccupied ? 'style="justify-content: space-between; gap: 8px; flex-wrap: wrap;"' : ''}>
+              ${standingPillHtml}
               <span class="unit-dir-status-pill ${pillClass}" id="unit-folder-badge-${uId}">${pillText}</span>
             </div>
           </article>
@@ -6537,6 +6924,25 @@ try {
         payBadge.style.color = '';
       }
 
+      const lateStandingBadge = document.getElementById('tdModalLateStatusBadge');
+      const syncTenantLateStandingBadge = (isSettled, overdueDaysVal) => {
+        if (!lateStandingBadge) return;
+        lateStandingBadge.style.backgroundColor = '';
+        lateStandingBadge.style.color = '';
+        const days = parseInt(overdueDaysVal || 0, 10) || 0;
+        if (!isSettled && days > 0) {
+          lateStandingBadge.textContent = `OVERDUE (${days} ${days === 1 ? 'DAY' : 'DAYS'} LATE)`;
+          lateStandingBadge.className = 'td-badge-pill td-badge-danger';
+        } else if (isSettled) {
+          lateStandingBadge.textContent = 'PAID ON TIME';
+          lateStandingBadge.className = 'td-badge-pill td-badge-success';
+        } else {
+          lateStandingBadge.textContent = 'UP TO DATE';
+          lateStandingBadge.className = 'td-badge-pill td-badge-warning';
+        }
+      };
+      syncTenantLateStandingBadge(!!t.is_paid_up, t.overdue_days || (t.settlement ? t.settlement.overdue_days : 0));
+
       const dueEl = document.getElementById('tdModalDueDate');
       if (dueEl) dueEl.textContent = fmtShortDate(new Date().toISOString());
 
@@ -6674,6 +7080,13 @@ try {
                 if (dueEl && resolvedNextDue) dueEl.textContent = fmtShortDate(resolvedNextDue);
                 if (paidEl) paidEl.textContent = lr.payment_date ? fmtShortDate(lr.payment_date) : (isPaid ? fmtShortDate(lr.due_date) : '--/--/--');
                 if (totEl) totEl.textContent = `PHP ${rDue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                const liveIsSettled = (data.tenant && typeof data.tenant.is_paid_up === 'boolean') ? data.tenant.is_paid_up : isPaid;
+                let liveOverdueDays = (data.tenant && data.tenant.overdue_days !== undefined) ? parseInt(data.tenant.overdue_days, 10) : 0;
+                if (!liveIsSettled && liveOverdueDays <= 0 && lr.due_date) {
+                  const computedDays = computeDaysLateClient(lr.due_date, SERVER_MANILA_TODAY);
+                  if (computedDays !== null && computedDays > 0) liveOverdueDays = computedDays;
+                }
+                syncTenantLateStandingBadge(liveIsSettled, liveOverdueDays);
                 if (lr.receipt_filename) {
                   window.currentActiveTenantReceiptPhoto = lr.receipt_filename;
                 }
@@ -10245,13 +10658,37 @@ try {
       document.getElementById('pdPaymentMethod').textContent = p.payment_method || 'GCash / Bank Transfer';
 
       let payDateStr = 'Pending submission';
+      let subDateRaw = '';
       if (p.payment_date) {
-        const pdDate = new Date(p.payment_date.includes('T') ? p.payment_date : p.payment_date + 'T00:00:00');
+        subDateRaw = String(p.payment_date);
+        const pdDate = new Date(subDateRaw.includes('T') ? subDateRaw : subDateRaw + 'T00:00:00');
         payDateStr = pdDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
       } else if (p.created_at && p.status !== 'pending_setup') {
-        payDateStr = new Date(p.created_at.replace(' ', 'T')).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+        subDateRaw = String(p.created_at);
+        payDateStr = new Date(subDateRaw.replace(' ', 'T')).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
       }
       document.getElementById('pdPaymentDate').textContent = payDateStr;
+
+      const timelinessWrap = document.getElementById('pdSubmissionTimelinessWrap');
+      if (timelinessWrap) {
+        timelinessWrap.innerHTML = '';
+        const pSt = String(p.status || '').toLowerCase();
+        if (p.due_date && subDateRaw && pSt !== 'pending_setup' && pSt !== 'unpaid') {
+          const daysLate = computeDaysLateClient(p.due_date, subDateRaw);
+          if (daysLate !== null) {
+            if (daysLate > 0) {
+              timelinessWrap.innerHTML = `<span class="clay-badge" style="background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-weight: 800; font-size: 11px; padding: 3px 10px; border-radius: 9999px; display: inline-block;">Submitted ${daysLate} ${daysLate === 1 ? 'day' : 'days'} late</span>`;
+            } else {
+              timelinessWrap.innerHTML = `<span class="clay-badge" style="background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-weight: 800; font-size: 11px; padding: 3px 10px; border-radius: 9999px; display: inline-block;">Submitted On Time</span>`;
+            }
+          }
+        } else if (p.due_date && (pSt === 'unpaid' || pSt === 'overdue' || pSt === 'rejected')) {
+          const daysOverdue = computeDaysLateClient(p.due_date, SERVER_MANILA_TODAY);
+          if (daysOverdue !== null && daysOverdue > 0) {
+            timelinessWrap.innerHTML = `<span class="clay-badge" style="background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-weight: 800; font-size: 11px; padding: 3px 10px; border-radius: 9999px; display: inline-block;">Overdue (${daysOverdue} ${daysOverdue === 1 ? 'day' : 'days'} late)</span>`;
+          }
+        }
+      }
 
       // Reference Number
       document.getElementById('pdRefNumber').textContent = p.reference_number || ('PAY-' + String(p.id).padStart(5, '0'));
@@ -10873,8 +11310,41 @@ try {
       initGlobalOwnerSearch();
     }
 
+    let baPaymentMethodChartInstance = null;
+    let baOverdueAgingChartInstance = null;
     let baForecastChartInstance = null;
     let baParetoChartInstance = null;
+
+    const baBarValueLabelsPlugin = {
+      id: 'baBarValueLabels',
+      afterDatasetsDraw(chart) {
+        const cfg = chart.options?.plugins?.baBarValueLabels;
+        if (!cfg || !cfg.display) return;
+        const meta = chart.getDatasetMeta(0);
+        if (!meta || !meta.data) return;
+        const formatter = typeof cfg.formatter === 'function' ? cfg.formatter : (v => String(v));
+        const { ctx, data } = chart;
+        const isHorizontal = chart.options?.indexAxis === 'y';
+        ctx.save();
+        ctx.font = '700 11px "Plus Jakarta Sans", Inter, system-ui, sans-serif';
+        ctx.fillStyle = '#4A3728';
+        meta.data.forEach((bar, i) => {
+          const rawVal = Number(data.datasets[0]?.data?.[i] ?? 0);
+          const text = formatter(rawVal, i);
+          if (!text) return;
+          if (isHorizontal) {
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, bar.x + 6, bar.y);
+          } else {
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(text, bar.x, Math.max(12, bar.y - 5));
+          }
+        });
+        ctx.restore();
+      }
+    };
 
     function escapeHtmlOwnerDash(str) {
       return String(str ?? '').replace(/[&<>"']/g, s => ({
@@ -10921,30 +11391,240 @@ try {
       }
 
       // -----------------------------------------------------------------------
-      // PILLAR 3A: NEXT-MONTH EXPECTED CASH FLOW KPI + PROJECTION CHART
+      // CHART 1: PAYMENT METHOD BREAKDOWN (DOUGHNUT)
+      // -----------------------------------------------------------------------
+      const methodRows = Array.isArray(ba.diagnostic?.payment_method_breakdown) ? ba.diagnostic.payment_method_breakdown : [];
+      const methodTotalCount = methodRows.reduce((s, r) => s + Number(r.payment_count || 0), 0);
+      const methodTotalAmount = methodRows.reduce((s, r) => s + Number(r.total_amount || 0), 0);
+      const elMethodBadge = document.getElementById('baPaymentMethodsCountBadge');
+      const elMethodCenter = document.getElementById('baPaymentMethodsCenter');
+      const elMethodCenterVal = document.getElementById('baPaymentMethodsCenterValue');
+      const elMethodCenterLbl = document.getElementById('baPaymentMethodsCenterLabel');
+      const elMethodLegend = document.getElementById('baPaymentMethodsLegend');
+      const elMethodEmpty = document.getElementById('baPaymentMethodsEmpty');
+      const methodCanvas = document.getElementById('chartPaymentMethods');
+      const methodPalette = ['#4A3728', '#B89B72', '#4F775A', '#D99B26', '#8C6D43', '#C97B63'];
+
+      if (elMethodBadge) elMethodBadge.textContent = `${methodTotalCount} Verified`;
+      if (elMethodCenterVal) elMethodCenterVal.textContent = formatPhpOwnerDash(methodTotalAmount);
+      if (elMethodCenterLbl) elMethodCenterLbl.textContent = `${methodTotalCount} Payment${methodTotalCount === 1 ? '' : 's'}`;
+
+      if (baPaymentMethodChartInstance) {
+        baPaymentMethodChartInstance.destroy();
+        baPaymentMethodChartInstance = null;
+      }
+      if (methodCanvas && typeof window.Chart !== 'undefined' && typeof window.Chart.getChart === 'function') {
+        const leftoverMethodChart = window.Chart.getChart(methodCanvas);
+        if (leftoverMethodChart) {
+          leftoverMethodChart.destroy();
+        }
+      }
+      if (methodRows.length === 0 || methodTotalCount === 0) {
+        if (elMethodEmpty) elMethodEmpty.classList.add('is-visible');
+        if (elMethodCenter) elMethodCenter.style.display = 'none';
+        if (elMethodLegend) elMethodLegend.innerHTML = '';
+      } else {
+        if (elMethodEmpty) elMethodEmpty.classList.remove('is-visible');
+        if (elMethodCenter) elMethodCenter.style.display = 'flex';
+        if (elMethodLegend) {
+          elMethodLegend.innerHTML = methodRows.map((r, idx) => {
+            const swatch = methodPalette[idx % methodPalette.length];
+            const pct = Number(r.share_pct || 0).toFixed(1);
+            return `
+              <span class="ba-method-legend-pill">
+                <span class="ba-method-swatch" style="background:${swatch};"></span>
+                <span>${escapeHtmlOwnerDash(r.method)}: ${Number(r.payment_count || 0)} (${pct}%)</span>
+              </span>
+            `;
+          }).join('');
+        }
+        if (methodCanvas && typeof window.Chart !== 'undefined') {
+          const isSingleMethod = methodRows.length === 1;
+          baPaymentMethodChartInstance = new Chart(methodCanvas, {
+            type: 'doughnut',
+            data: {
+              labels: methodRows.map(r => r.method),
+              datasets: [{
+                data: methodRows.map(r => {
+                  const amt = Number(r.total_amount || 0);
+                  return amt > 0 ? amt : Number(r.payment_count || 0);
+                }),
+                backgroundColor: methodRows.map((_, idx) => methodPalette[idx % methodPalette.length]),
+                borderColor: '#FFFDF9',
+                borderWidth: isSingleMethod ? 0 : 2.5,
+                hoverOffset: 6
+              }]
+            },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              rotation: 0,
+              circumference: 360,
+              cutout: '68%',
+              layout: { padding: 6 },
+              animation: {
+                animateRotate: false,
+                animateScale: true,
+                duration: 350
+              },
+              plugins: {
+                legend: { display: false },
+                tooltip: {
+                  backgroundColor: '#F5F0E6',
+                  titleColor: '#4A3728',
+                  bodyColor: '#4A3728',
+                  borderColor: '#B89B72',
+                  borderWidth: 1,
+                  callbacks: {
+                    label: ctx => {
+                      const row = methodRows[ctx.dataIndex] || {};
+                      const cnt = Number(row.payment_count || 0);
+                      const amt = formatPhpOwnerDash(row.total_amount || 0);
+                      const pct = Number(row.share_pct || 0).toFixed(1);
+                      return ` ${row.method || ctx.label}: ${cnt} payment${cnt === 1 ? '' : 's'} (${amt} - ${pct}%)`;
+                    }
+                  }
+                }
+              }
+            }
+          });
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // CHART 2: OVERDUE AGING ANALYSIS (4 DAY BUCKETS)
+      // -----------------------------------------------------------------------
+      const aging = ba.diagnostic?.overdue_aging || {};
+      const agingBuckets = Array.isArray(aging.buckets) && aging.buckets.length === 4
+        ? aging.buckets
+        : [
+            { bucket: '1–7 Days Late', tier: 'minor', unpaid_amount: 0, bills_count: 0, affected_tenants: 0 },
+            { bucket: '8–14 Days Late', tier: 'moderate', unpaid_amount: 0, bills_count: 0, affected_tenants: 0 },
+            { bucket: '15–30 Days Late', tier: 'serious', unpaid_amount: 0, bills_count: 0, affected_tenants: 0 },
+            { bucket: '30+ Days Late', tier: 'critical', unpaid_amount: 0, bills_count: 0, affected_tenants: 0 }
+          ];
+      const totalOverdueAmt = Number(aging.total_overdue_amount || 0);
+      const elAgingBadge = document.getElementById('baOverdueAgingBadge');
+      const elAgingPills = document.getElementById('baOverdueAgingPills');
+      const elAgingEmpty = document.getElementById('baOverdueAgingEmpty');
+      const agingCanvas = document.getElementById('chartOverdueAging');
+      const agingColors = ['#F59E0B', '#EA580C', '#E11D48', '#991B1B'];
+
+      if (elAgingBadge) {
+        const affectedCount = Number(aging.total_affected_tenants || 0);
+        elAgingBadge.textContent = totalOverdueAmt > 0
+          ? `${formatPhpOwnerDash(totalOverdueAmt)} (${affectedCount} Tenant${affectedCount === 1 ? '' : 's'})`
+          : '₱0.00 Overdue';
+      }
+      if (elAgingPills) {
+        elAgingPills.innerHTML = agingBuckets.map(b => {
+          const tCount = Number(b.affected_tenants || 0);
+          return `
+            <div class="ba-aging-pill tier-${escapeHtmlOwnerDash(b.tier || 'minor')}">
+              <div class="ba-aging-pill-label">${escapeHtmlOwnerDash(b.bucket)}</div>
+              <div class="ba-aging-pill-val">${formatPhpOwnerDash(b.unpaid_amount || 0)}</div>
+              <div class="ba-aging-pill-meta">${tCount} tenant${tCount === 1 ? '' : 's'}</div>
+            </div>
+          `;
+        }).join('');
+      }
+      if (baOverdueAgingChartInstance) {
+        baOverdueAgingChartInstance.destroy();
+        baOverdueAgingChartInstance = null;
+      }
+      if (totalOverdueAmt <= 0) {
+        if (elAgingEmpty) elAgingEmpty.classList.add('is-visible');
+      } else {
+        if (elAgingEmpty) elAgingEmpty.classList.remove('is-visible');
+        if (agingCanvas && typeof window.Chart !== 'undefined') {
+          baOverdueAgingChartInstance = new Chart(agingCanvas, {
+            type: 'bar',
+            data: {
+              labels: agingBuckets.map(b => b.bucket),
+              datasets: [{
+                label: 'Unpaid Balance (₱)',
+                data: agingBuckets.map(b => Number(b.unpaid_amount || 0)),
+                backgroundColor: agingColors,
+                borderRadius: 8,
+                maxBarThickness: 26
+              }]
+            },
+            plugins: [baBarValueLabelsPlugin],
+            options: {
+              indexAxis: 'y',
+              responsive: true,
+              maintainAspectRatio: false,
+              layout: { padding: { right: 76 } },
+              plugins: {
+                legend: { display: false },
+                baBarValueLabels: {
+                  display: true,
+                  formatter: v => (v > 0 ? formatPhpOwnerDash(v) : '')
+                },
+                tooltip: {
+                  backgroundColor: '#F5F0E6',
+                  titleColor: '#4A3728',
+                  bodyColor: '#4A3728',
+                  borderColor: '#B89B72',
+                  borderWidth: 1,
+                  callbacks: {
+                    label: ctx => {
+                      const b = agingBuckets[ctx.dataIndex] || {};
+                      const tCount = Number(b.affected_tenants || 0);
+                      const billCount = Number(b.bills_count || 0);
+                      return ` Unpaid: ${formatPhpOwnerDash(b.unpaid_amount || 0)} (${tCount} tenant${tCount === 1 ? '' : 's'} · ${billCount} bill${billCount === 1 ? '' : 's'})`;
+                    }
+                  }
+                }
+              },
+              scales: {
+                x: {
+                  beginAtZero: true,
+                  grid: { color: 'rgba(140, 109, 67, 0.14)' },
+                  ticks: { color: '#8C6D43', font: { size: 10.5, weight: '600' }, callback: v => `₱${Number(v).toLocaleString()}` }
+                },
+                y: {
+                  grid: { display: false },
+                  ticks: { color: '#4A3728', font: { size: 11, weight: '700' } }
+                }
+              }
+            }
+          });
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // CHART 4 / PILLAR 3A: NEXT-MONTH EXPECTED CASH FLOW KPI + 3-BAR CHART
       // -----------------------------------------------------------------------
       const cf = ba.predictive?.cash_flow_forecast || {};
       const elFcMonth = document.getElementById('baForecastMonthBadge');
       const elFcExp = document.getElementById('baForecastExpected');
       const elFcConf = document.getElementById('baForecastConfidenceBadge');
       const elFcSub = document.getElementById('baForecastSub');
+      const elFcProjectedTotal = document.getElementById('baForecastProjectedTotal');
       const elFcRent = document.getElementById('baForecastRent');
-      const elFcVac = document.getElementById('baForecastVacancy');
 
-      if (elFcMonth) elFcMonth.textContent = cf.forecast_month_label ? `Forecast · ${cf.forecast_month_label}` : 'Projection';
-      if (elFcExp) elFcExp.textContent = formatPhpOwnerDash(cf.expected_cash_inflow || 0);
+      const baseUnitRent = Number(cf.occupied_unit_rent_potential || 0);
+      const parkingAddons = Number(cf.parking_addons_potential || 0);
+      const projectedCollection = Number(cf.expected_cash_inflow || 0);
+      const collectionFactorPct = Number(cf.historical_collection_factor_pct || 0).toFixed(1);
+
+      if (elFcMonth) {
+        elFcMonth.textContent = cf.forecast_month_label
+          ? `${cf.forecast_month_label} · Total ${formatPhpOwnerDash(projectedCollection)}`
+          : `Total ${formatPhpOwnerDash(projectedCollection)}`;
+      }
+      if (elFcExp) elFcExp.textContent = formatPhpOwnerDash(projectedCollection);
       if (elFcConf) {
-        const fac = Number(cf.historical_collection_factor_pct || 0).toFixed(1);
-        elFcConf.textContent = cf.has_historical_baseline ? `Collection Rate: ${fac}%` : `Baseline: ${fac}%`;
+        elFcConf.textContent = cf.has_historical_baseline
+          ? `Collection Rate: ${collectionFactorPct}%`
+          : `Baseline: ${collectionFactorPct}%`;
       }
       if (elFcSub) {
-        elFcSub.textContent = `For ${cf.forecast_month_label || 'next month'} · Parking/Add-ons: ${formatPhpOwnerDash(cf.parking_addons_potential || 0)}`;
+        elFcSub.textContent = `For ${cf.forecast_month_label || 'next month'} · Parking/Add-ons: ${formatPhpOwnerDash(parkingAddons)}`;
       }
-      if (elFcRent) elFcRent.textContent = formatPhpOwnerDash(cf.occupied_unit_rent_potential || 0);
-      if (elFcVac) {
-        const totVac = Number(cf.vacant_unit_opportunity || 0) + Number(cf.vacant_parking_opportunity || 0);
-        elFcVac.textContent = '+' + formatPhpOwnerDash(totVac);
-      }
+      if (elFcProjectedTotal) elFcProjectedTotal.textContent = formatPhpOwnerDash(projectedCollection);
+      if (elFcRent) elFcRent.textContent = formatPhpOwnerDash(baseUnitRent + parkingAddons);
 
       const forecastCanvas = document.getElementById('chartCashFlowForecast');
       if (forecastCanvas && typeof window.Chart !== 'undefined') {
@@ -10952,30 +11632,31 @@ try {
           baForecastChartInstance.destroy();
           baForecastChartInstance = null;
         }
-        const fullCapacityTotal = Number(cf.optimistic_cash_inflow || 0) + Number(cf.vacant_unit_opportunity || 0) + Number(cf.vacant_parking_opportunity || 0);
         baForecastChartInstance = new Chart(forecastCanvas, {
           type: 'bar',
           data: {
-            labels: ['Avg Monthly Collected', `Expected (${cf.forecast_month_label || 'Next Mo'})`, 'Full Capacity Ceiling'],
+            labels: ['Expected Base Rent', 'Projected Collection', 'Parking & Add-ons'],
             datasets: [{
               label: 'Cash Flow (₱)',
-              data: [
-                Number(cf.historical_avg_collected || 0),
-                Number(cf.expected_cash_inflow || 0),
-                fullCapacityTotal
-              ],
-              backgroundColor: ['#B89B72', '#4A3728', '#E8D8B0'],
-              borderColor: ['#8C6D43', '#4A3728', '#8C6D43'],
+              data: [baseUnitRent, projectedCollection, parkingAddons],
+              backgroundColor: ['#B89B72', '#4A3728', '#4F775A'],
+              borderColor: ['#8C6D43', '#4A3728', '#3B5E44'],
               borderWidth: 1.5,
               borderRadius: 10,
-              maxBarThickness: 56
+              maxBarThickness: 54
             }]
           },
+          plugins: [baBarValueLabelsPlugin],
           options: {
             responsive: true,
             maintainAspectRatio: false,
+            layout: { padding: { top: 24 } },
             plugins: {
               legend: { display: false },
+              baBarValueLabels: {
+                display: true,
+                formatter: v => formatPhpOwnerDash(v)
+              },
               tooltip: {
                 backgroundColor: '#F5F0E6',
                 titleColor: '#4A3728',
@@ -10983,7 +11664,13 @@ try {
                 borderColor: '#B89B72',
                 borderWidth: 1,
                 callbacks: {
-                  label: ctx => ` ${formatPhpOwnerDash(ctx.parsed.y || 0)}`
+                  label: ctx => {
+                    const idx = ctx.dataIndex;
+                    const amt = formatPhpOwnerDash(ctx.parsed.y || 0);
+                    if (idx === 0) return ` Base unit rent: ${amt}`;
+                    if (idx === 1) return ` Projected inflow (${collectionFactorPct}% rate): ${amt}`;
+                    return ` Assigned parking & storage: ${amt}`;
+                  }
                 }
               }
             },
@@ -11081,90 +11768,92 @@ try {
       }
 
       // -----------------------------------------------------------------------
-      // PILLAR 2A: MAINTENANCE REQUESTS BY CATEGORY (CHART ONLY — NO DUPLICATE TABLE)
+      // CHART 3 / PILLAR 2A: MAINTENANCE REQUESTS BY CATEGORY (SORTED HORIZONTAL BARS — VOLUME ONLY)
       // -----------------------------------------------------------------------
-      const paretoRows = ba.diagnostic?.pareto_maintenance || [];
+      const rawMaintRows = Array.isArray(ba.diagnostic?.pareto_maintenance) ? ba.diagnostic.pareto_maintenance : [];
+      const sortedMaintRows = [...rawMaintRows].sort((a, b) => Number(b.ticket_count || 0) - Number(a.ticket_count || 0));
+      const nonZeroMaintRows = sortedMaintRows.filter(r => Number(r.ticket_count || 0) > 0);
+      const maintChartRows = nonZeroMaintRows.length > 0 ? nonZeroMaintRows : sortedMaintRows;
+      const maintTotalRequests = sortedMaintRows.reduce((s, r) => s + Number(r.ticket_count || 0), 0);
+
+      const elMaintBadge = document.getElementById('baMaintenanceTotalBadge');
+      const elMaintTopCat = document.getElementById('baMaintenanceTopCat');
+      const elMaintTotalReqs = document.getElementById('baMaintenanceTotalRequests');
+      const elMaintEmpty = document.getElementById('baMaintenanceEmpty');
       const paretoCanvas = document.getElementById('chartMaintenancePareto');
-      if (paretoCanvas && typeof window.Chart !== 'undefined') {
-        if (baParetoChartInstance) {
-          baParetoChartInstance.destroy();
-          baParetoChartInstance = null;
-        }
-        baParetoChartInstance = new Chart(paretoCanvas, {
-          data: {
-            labels: paretoRows.map(r => r.category),
-            datasets: [
-              {
-                type: 'line',
-                label: 'Cumulative %',
-                data: paretoRows.map(r => Number(r.cumulative_pct || 0)),
-                borderColor: '#4A3728',
-                backgroundColor: '#F5F0E6',
-                borderWidth: 2.5,
-                tension: 0.25,
-                pointRadius: 4,
-                pointBackgroundColor: '#4A3728',
-                yAxisID: 'yCum',
-                order: 1
-              },
-              {
-                type: 'bar',
+      const maintPalette = ['#4A3728', '#8C6D43', '#B89B72', '#C9B18B', '#D4BD94', '#E8D8B0'];
+
+      if (elMaintBadge) elMaintBadge.textContent = `${maintTotalRequests} Request${maintTotalRequests === 1 ? '' : 's'}`;
+      if (elMaintTopCat) {
+        elMaintTopCat.textContent = nonZeroMaintRows.length > 0
+          ? `${nonZeroMaintRows[0].category} (${Number(nonZeroMaintRows[0].ticket_count || 0)})`
+          : 'No Requests Yet';
+      }
+      if (elMaintTotalReqs) elMaintTotalReqs.textContent = `${maintTotalRequests} Request${maintTotalRequests === 1 ? '' : 's'}`;
+
+      if (baParetoChartInstance) {
+        baParetoChartInstance.destroy();
+        baParetoChartInstance = null;
+      }
+      if (maintTotalRequests === 0) {
+        if (elMaintEmpty) elMaintEmpty.classList.add('is-visible');
+      } else {
+        if (elMaintEmpty) elMaintEmpty.classList.remove('is-visible');
+        if (paretoCanvas && typeof window.Chart !== 'undefined') {
+          baParetoChartInstance = new Chart(paretoCanvas, {
+            type: 'bar',
+            data: {
+              labels: maintChartRows.map(r => r.category),
+              datasets: [{
                 label: 'Requests',
-                data: paretoRows.map(r => Number(r.ticket_count || 0)),
-                backgroundColor: ['#8C6D43', '#B89B72', '#D4BD94', '#E8D8B0', '#C9B18B'],
+                data: maintChartRows.map(r => Number(r.ticket_count || 0)),
+                backgroundColor: maintChartRows.map((_, idx) => maintPalette[idx % maintPalette.length]),
                 borderRadius: 8,
-                maxBarThickness: 44,
-                yAxisID: 'yCount',
-                order: 2
-              }
-            ]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-              legend: {
-                position: 'top',
-                labels: { usePointStyle: true, pointStyle: 'circle', color: '#4A3728', font: { size: 11, weight: '700' } }
-              },
-              tooltip: {
-                backgroundColor: '#F5F0E6',
-                titleColor: '#4A3728',
-                bodyColor: '#4A3728',
-                borderColor: '#B89B72',
-                borderWidth: 1,
-                callbacks: {
-                  label: ctx => {
-                    const row = paretoRows[ctx.dataIndex];
-                    if (ctx.dataset.yAxisID === 'yCum') {
-                      return ` Cumulative Share: ${Number(ctx.parsed.y || 0).toFixed(1)}%`;
+                maxBarThickness: 24
+              }]
+            },
+            plugins: [baBarValueLabelsPlugin],
+            options: {
+              indexAxis: 'y',
+              responsive: true,
+              maintainAspectRatio: false,
+              layout: { padding: { right: 34 } },
+              plugins: {
+                legend: { display: false },
+                baBarValueLabels: {
+                  display: true,
+                  formatter: v => (v > 0 ? String(v) : '')
+                },
+                tooltip: {
+                  backgroundColor: '#F5F0E6',
+                  titleColor: '#4A3728',
+                  bodyColor: '#4A3728',
+                  borderColor: '#B89B72',
+                  borderWidth: 1,
+                  callbacks: {
+                    label: ctx => {
+                      const row = maintChartRows[ctx.dataIndex] || {};
+                      const cnt = Number(row.ticket_count || 0);
+                      const share = Number(row.request_share_percentage || 0).toFixed(1);
+                      return ` Requests: ${cnt} (${share}%)`;
                     }
-                    const share = row ? Number(row.request_share_percentage || 0).toFixed(1) : '0.0';
-                    return ` Requests: ${Number(ctx.parsed.y || 0)} (${share}%)`;
                   }
                 }
-              }
-            },
-            scales: {
-              x: { grid: { display: false }, ticks: { color: '#4A3728', font: { size: 11.5, weight: '700' } } },
-              yCount: {
-                type: 'linear',
-                position: 'left',
-                beginAtZero: true,
-                grid: { color: 'rgba(140, 109, 67, 0.14)' },
-                ticks: { color: '#8C6D43', font: { size: 11 }, stepSize: 1, precision: 0 }
               },
-              yCum: {
-                type: 'linear',
-                position: 'right',
-                min: 0,
-                max: 100,
-                grid: { display: false },
-                ticks: { color: '#4A3728', font: { size: 11, weight: '700' }, callback: v => `${v}%` }
+              scales: {
+                x: {
+                  beginAtZero: true,
+                  grid: { color: 'rgba(140, 109, 67, 0.14)' },
+                  ticks: { color: '#8C6D43', font: { size: 11, weight: '600' }, stepSize: 1, precision: 0 }
+                },
+                y: {
+                  grid: { display: false },
+                  ticks: { color: '#4A3728', font: { size: 11.5, weight: '700' } }
+                }
               }
             }
-          }
-        });
+          });
+        }
       }
     }
 

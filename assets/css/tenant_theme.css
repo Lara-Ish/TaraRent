@@ -2349,14 +2349,72 @@ body.tenant-portal-shell .report-status-pill--acknowledged {
 
   body.tenant-portal-shell #tenantOverview .kpi-grid,
   body.tenant-portal-shell #tenantOverview .ba-unified-kpi-grid {
-    grid-template-columns: 1fr;
-    gap: 14px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 20px;
   }
 
   body.tenant-portal-shell #tenantOverview .kpi-card,
   body.tenant-portal-shell #tenantOverview .tenant-dash-summary-card {
-    min-height: 104px !important;
-    padding: 18px 20px !important;
+    min-height: 92px !important;
+    padding: 12px 12px !important;
+    border-radius: 14px !important;
+    align-items: center !important;
+    text-align: center !important;
+    justify-content: space-between !important;
+    gap: 6px;
+  }
+
+  body.tenant-portal-shell #tenantOverview .ba-unified-kpi-grid .kpi-card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  body.tenant-portal-shell #tenantOverview .kpi-card > div:last-child {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  body.tenant-portal-shell #tenantOverview .kpi-card-top-row,
+  body.tenant-portal-shell #tenantOverview .kpi-top {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    margin-bottom: 2px;
+  }
+
+  body.tenant-portal-shell #tenantOverview .kpi-label {
+    font-size: 10px;
+    line-height: 1.2;
+    text-align: center;
+  }
+
+  body.tenant-portal-shell #tenantOverview .kpi-pill-tag {
+    font-size: 9px;
+    padding: 2px 7px;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  body.tenant-portal-shell #tenantOverview .kpi-value {
+    font-size: clamp(1rem, 4.1vw, 1.3rem) !important;
+    line-height: 1.15;
+    margin-bottom: 2px;
+    text-align: center;
+    justify-content: center;
+  }
+
+  body.tenant-portal-shell #tenantOverview .kpi-subtitle {
+    margin-top: 2px;
+    font-size: 9.8px;
+    line-height: 1.25;
+    justify-content: center;
+    text-align: center;
+    flex-wrap: wrap;
   }
 
   body.tenant-portal-shell .maintenance-folder-body,

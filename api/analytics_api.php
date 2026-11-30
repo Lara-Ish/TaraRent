@@ -250,6 +250,170 @@ try {
     }
     unset($um);
 
+    // 7B. Payment Method Breakdown (Approved / Verified Payments Only)
+    $pmMethodStmt = $pdo->query("
+        SELECT payment_method, amount_paid, amount_due
+        FROM payments
+        WHERE status = 'approved'
+    ");
+    $approvedMethodRows = $pmMethodStmt->fetchAll(PDO::FETCH_ASSOC);
+    $methodAgg = [];
+    $totalMethodAmount = 0.0;
+    $totalMethodCount = 0;
+
+    foreach ($approvedMethodRows as $pmr) {
+        $rawMethod = trim((string)($pmr['payment_method'] ?? ''));
+        $cleanMethod = trim((string)preg_replace('/\s*\(Ref:[^)]*\)\s*$/i', '', $rawMethod));
+        if ($cleanMethod === '') {
+            $cleanMethod = 'Bank Transfer';
+        } elseif (stripos($cleanMethod, 'gcash') !== false) {
+            $cleanMethod = 'GCash';
+        } elseif (stripos($cleanMethod, 'maya') !== false || stripos($cleanMethod, 'paymaya') !== false) {
+            $cleanMethod = 'Maya';
+        } elseif (stripos($cleanMethod, 'cash') !== false) {
+            $cleanMethod = 'Cash';
+        } elseif (stripos($cleanMethod, 'bank') !== false) {
+            $cleanMethod = 'Bank Transfer';
+        } else {
+            $cleanMethod = ucwords(strtolower($cleanMethod));
+        }
+
+        $amt = (float)($pmr['amount_paid'] ?? 0);
+        if ($amt <= 0) {
+            $amt = (float)($pmr['amount_due'] ?? 0);
+        }
+
+        if (!isset($methodAgg[$cleanMethod])) {
+            $methodAgg[$cleanMethod] = [
+                'method' => $cleanMethod,
+                'payment_count' => 0,
+                'total_amount' => 0.0
+            ];
+        }
+        $methodAgg[$cleanMethod]['payment_count']++;
+        $methodAgg[$cleanMethod]['total_amount'] += $amt;
+        $totalMethodCount++;
+        $totalMethodAmount += $amt;
+    }
+
+    $paymentMethodBreakdown = array_values($methodAgg);
+    usort($paymentMethodBreakdown, static function (array $a, array $b): int {
+        if ($b['total_amount'] !== $a['total_amount']) {
+            return $b['total_amount'] <=> $a['total_amount'];
+        }
+        return $b['payment_count'] <=> $a['payment_count'];
+    });
+    foreach ($paymentMethodBreakdown as &$pmb) {
+        $pmb['total_amount'] = round($pmb['total_amount'], 2);
+        $pmb['share_pct'] = $totalMethodAmount > 0
+            ? round(($pmb['total_amount'] / $totalMethodAmount) * 100, 1)
+            : ($totalMethodCount > 0 ? round(($pmb['payment_count'] / $totalMethodCount) * 100, 1) : 0.0);
+    }
+    unset($pmb);
+
+    // 7C. Overdue Aging Analysis (1-7, 8-14, 15-30, 30+ Days Late using Asia/Manila)
+    $manilaTz = new DateTimeZone('Asia/Manila');
+    $manilaNow = new DateTimeImmutable('now', $manilaTz);
+    $todayMidnight = DateTimeImmutable::createFromFormat('!Y-m-d', $manilaNow->format('Y-m-d'), $manilaTz);
+
+    $agingBuckets = [
+        '1-7' => [
+            'bucket' => '1–7 Days Late',
+            'subtitle' => 'Grace / Minor delay',
+            'tier' => 'minor',
+            'unpaid_amount' => 0.0,
+            'bills_count' => 0,
+            'tenant_ids' => []
+        ],
+        '8-14' => [
+            'bucket' => '8–14 Days Late',
+            'subtitle' => 'Moderate delay',
+            'tier' => 'moderate',
+            'unpaid_amount' => 0.0,
+            'bills_count' => 0,
+            'tenant_ids' => []
+        ],
+        '15-30' => [
+            'bucket' => '15–30 Days Late',
+            'subtitle' => 'Serious delay',
+            'tier' => 'serious',
+            'unpaid_amount' => 0.0,
+            'bills_count' => 0,
+            'tenant_ids' => []
+        ],
+        '30+' => [
+            'bucket' => '30+ Days Late',
+            'subtitle' => 'Critical delinquency',
+            'tier' => 'critical',
+            'unpaid_amount' => 0.0,
+            'bills_count' => 0,
+            'tenant_ids' => []
+        ]
+    ];
+
+    $agingStmt = $pdo->query("
+        SELECT p.tenant_id, p.due_date, GREATEST(0, COALESCE(p.amount_due, 0) - COALESCE(p.amount_paid, 0)) AS balance
+        FROM payments p
+        JOIN users usr ON p.tenant_id = usr.id
+        WHERE usr.role = 'tenant'
+          AND usr.is_active = TRUE
+          AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
+          AND usr.deleted_at IS NULL
+          AND p.status NOT IN ('approved', 'pending_setup')
+          AND p.due_date IS NOT NULL
+          AND GREATEST(0, COALESCE(p.amount_due, 0) - COALESCE(p.amount_paid, 0)) > 0.01
+    ");
+    $agingRows = $agingStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $totalOverdueAmount = 0.0;
+    $totalOverdueBills = 0;
+    $allOverdueTenantIds = [];
+
+    foreach ($agingRows as $ar) {
+        $dueTs = strtotime((string)($ar['due_date'] ?? ''));
+        if ($dueTs === false || !$todayMidnight) {
+            continue;
+        }
+        $dueMidnight = DateTimeImmutable::createFromFormat('!Y-m-d', date('Y-m-d', $dueTs), $manilaTz);
+        if (!$dueMidnight) {
+            continue;
+        }
+        $daysLate = (int)floor(($todayMidnight->getTimestamp() - $dueMidnight->getTimestamp()) / 86400);
+        if ($daysLate < 1) {
+            continue;
+        }
+
+        $bucketKey = $daysLate <= 7 ? '1-7' : ($daysLate <= 14 ? '8-14' : ($daysLate <= 30 ? '15-30' : '30+'));
+        $bal = (float)$ar['balance'];
+        $tid = (int)$ar['tenant_id'];
+
+        $agingBuckets[$bucketKey]['unpaid_amount'] += $bal;
+        $agingBuckets[$bucketKey]['bills_count']++;
+        $agingBuckets[$bucketKey]['tenant_ids'][$tid] = true;
+
+        $totalOverdueAmount += $bal;
+        $totalOverdueBills++;
+        $allOverdueTenantIds[$tid] = true;
+    }
+
+    $overdueAgingList = [];
+    foreach ($agingBuckets as $ab) {
+        $overdueAgingList[] = [
+            'bucket' => $ab['bucket'],
+            'subtitle' => $ab['subtitle'],
+            'tier' => $ab['tier'],
+            'unpaid_amount' => round($ab['unpaid_amount'], 2),
+            'bills_count' => $ab['bills_count'],
+            'affected_tenants' => count($ab['tenant_ids'])
+        ];
+    }
+    $overdueAgingSummary = [
+        'total_overdue_amount' => round($totalOverdueAmount, 2),
+        'total_overdue_bills' => $totalOverdueBills,
+        'total_affected_tenants' => count($allOverdueTenantIds),
+        'buckets' => $overdueAgingList
+    ];
+
     // 8. Maintenance Request Category Breakdown by Volume (Plumbing, Electrical, Structural, Carpentry, General)
     $catStmt = $pdo->query("
         SELECT 
@@ -708,13 +872,17 @@ try {
         'charts' => [
             'monthly_collection_efficiency' => $monthlyCollections,
             'maintenance_by_unit' => $unitMaintenance,
-            'maintenance_by_category' => $categoryAnalytics
+            'maintenance_by_category' => $categoryAnalytics,
+            'payment_method_breakdown' => $paymentMethodBreakdown,
+            'overdue_aging' => $overdueAgingSummary
         ],
         'business_analytics' => [
             'descriptive' => $descriptiveBa,
             'diagnostic' => [
                 'pareto_maintenance' => $paretoMaintenance,
-                'unit_health_index' => $unitHealthIndex
+                'unit_health_index' => $unitHealthIndex,
+                'payment_method_breakdown' => $paymentMethodBreakdown,
+                'overdue_aging' => $overdueAgingSummary
             ],
             'predictive' => [
                 'cash_flow_forecast' => $cashFlowForecast,

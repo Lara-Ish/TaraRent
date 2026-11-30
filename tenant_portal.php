@@ -607,6 +607,13 @@ $billingState = TenantService::resolveTenantBillingState($user, $allTenantPaymen
 $nextDueDateDisplay = $billingState['next_due_display'];
 $shortDueDateDisplay = $billingState['short_due_display'];
 
+$manilaTodayStr = TenantService::getManilaNow()->format('Y-m-d');
+$paymentDueEvalDate = ($tenantRentBalance > 0.01 && !empty($earliestDueDate))
+    ? (string)$earliestDueDate
+    : (string)($billingState['next_due_date'] ?? '');
+$tenantDaysLate = TenantService::computeDaysLate($paymentDueEvalDate, $manilaTodayStr);
+$isTenantOverdueUnpaid = ($tenantRentBalance > 0.01 && !$hasPendingPayment && $tenantDaysLate !== null && $tenantDaysLate > 0);
+
 // Dynamic maintenance counts for tickets submitted by this tenant
 $activeTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['status'], ['Pending', 'On-Going', 'open', 'in_progress'])));
 $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['status'], ['Done', 'resolved', 'closed'])));
@@ -655,7 +662,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
 
   <!-- Claymorphism Design System, Aligned Layout Shell & Shared Sidebar Controller -->
   <link rel="stylesheet" href="assets/css/claymorphism.css?v=20261130d">
-  <link rel="stylesheet" href="assets/css/tenant_theme.css?v=20261130e">
+  <link rel="stylesheet" href="assets/css/tenant_theme.css?v=20261130f">
   <script src="assets/js/sidebar.js?v=20261112b"></script>
 
   <!-- Dedicated OCR Library (Tesseract.js) -->
@@ -1942,9 +1949,19 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                 <span style="color: #8C6D43; font-weight: 700;">Balance:</span>
                 <strong style="color: #4A3728;">₱<?= $rentBalanceDisplay ?></strong>
               </span>
-              <span class="owner-live-clock" style="display: inline-flex; align-items: center; gap: 6px;">
+              <span class="owner-live-clock" style="display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                 <span style="color: #8C6D43; font-weight: 700;">Next Due:</span>
                 <strong style="color: #4A3728;"><?= htmlspecialchars($nextDueDateDisplay) ?></strong>
+                <?php if ($isTenantOverdueUnpaid): ?>
+                  <span style="display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 9999px; background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-size: 11px; font-weight: 800; white-space: nowrap;">
+                    • <?= (int)$tenantDaysLate ?> <?= (int)$tenantDaysLate === 1 ? 'day' : 'days' ?> late
+                  </span>
+                <?php elseif ($tenantDaysLate !== null && $tenantDaysLate <= 0): ?>
+                  <?php $daysUntilDue = abs((int)$tenantDaysLate); ?>
+                  <span style="display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 9999px; background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.3); font-size: 11px; font-weight: 800; white-space: nowrap;">
+                    <?= $daysUntilDue === 0 ? '• Due today' : '• Due in ' . $daysUntilDue . ' ' . ($daysUntilDue === 1 ? 'day' : 'days') ?>
+                  </span>
+                <?php endif; ?>
               </span>
             </div>
           </div>
@@ -2070,6 +2087,27 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                     <?php endif; ?>
                   </div>
                 </div>
+
+                <?php if ($isTenantOverdueUnpaid): ?>
+                  <div id="tenantPaymentLateNotice" style="margin: 0 auto 18px; max-width: 680px; background: #FEE2E2; border: 1.5px solid rgba(220, 38, 38, 0.35); border-radius: 14px; padding: 12px 16px; display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; text-align: center; color: #991B1B; font-size: 13px; font-weight: 700; box-shadow: 0 2px 8px rgba(153, 27, 27, 0.08);" role="status">
+                    <span style="display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 9999px; background: #991B1B; color: #FFFFFF; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.03em;">
+                      <?= (int)$tenantDaysLate ?> <?= (int)$tenantDaysLate === 1 ? 'day' : 'days' ?> late
+                    </span>
+                    <span>
+                      Rent due <strong><?= htmlspecialchars(!empty($paymentDueEvalDate) ? date('M d, Y', strtotime($paymentDueEvalDate)) : $nextDueDateDisplay) ?></strong> is overdue. Please upload your payment proof to settle your balance.
+                    </span>
+                  </div>
+                <?php elseif ($tenantDaysLate !== null && $tenantDaysLate <= 0): ?>
+                  <?php $daysUntilDue = abs((int)$tenantDaysLate); ?>
+                  <div id="tenantPaymentLateNotice" style="margin: 0 auto 18px; max-width: 680px; background: #DCFCE7; border: 1px solid rgba(22, 163, 74, 0.3); border-radius: 14px; padding: 10px 16px; display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; text-align: center; color: #166534; font-size: 12.5px; font-weight: 700;" role="status">
+                    <span style="display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 9999px; background: #166534; color: #FFFFFF; font-size: 11px; font-weight: 800; text-transform: uppercase;">On Time</span>
+                    <span>
+                      <?= $daysUntilDue === 0
+                        ? 'Your current payment cycle is due today (' . htmlspecialchars($nextDueDateDisplay) . ').'
+                        : 'Next Due Date: ' . htmlspecialchars($nextDueDateDisplay) . ' (' . ($tenantRentBalance <= 0.01 ? 'Paid · Due in ' : 'Due in ') . $daysUntilDue . ' ' . ($daysUntilDue === 1 ? 'day' : 'days') . ').' ?>
+                    </span>
+                  </div>
+                <?php endif; ?>
 
                 <!-- Form: Multipart POST Form for Payment Proof Upload -->
                 <form id="paymentUploadForm" method="POST" action="tenant_portal.php?section=tenantPayments" enctype="multipart/form-data">
