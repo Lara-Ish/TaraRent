@@ -62,28 +62,55 @@ try {
           AND (is_archived = TRUE OR deleted_at IS NOT NULL)
     ")->fetchColumn();
 
+    $manilaTz = new DateTimeZone('Asia/Manila');
+    $manilaNow = new DateTimeImmutable('now', $manilaTz);
+    $todayMidnight = DateTimeImmutable::createFromFormat('!Y-m-d', $manilaNow->format('Y-m-d'), $manilaTz);
+    $currentManilaMonthKey = $manilaNow->format('Y-m');
+
     // =========================================================================
-    // 3. FINANCIAL & REVENUE METRICS (PAYMENTS)
+    // 3. FINANCIAL & REVENUE METRICS (PAYMENTS; active-lease unpaid guardrail)
     // =========================================================================
-    $finStmt = $pdo->query("
-        SELECT 
-            COALESCE(SUM(CASE WHEN status != 'pending_setup' THEN amount_due ELSE 0 END), 0) AS total_receivables_billed,
-            COALESCE(SUM(CASE WHEN status = 'approved' THEN amount_paid ELSE 0 END), 0) AS total_revenue_collected,
-            COALESCE(SUM(CASE WHEN status NOT IN ('approved', 'pending_setup') AND amount_due IS NOT NULL THEN (amount_due - COALESCE(amount_paid, 0)) ELSE 0 END), 0) AS total_outstanding_balance,
-            COUNT(CASE WHEN status = 'approved' THEN 1 END) AS paid_payments_count,
-            COUNT(CASE WHEN status NOT IN ('approved', 'pending_setup') THEN 1 END) AS unpaid_payments_count,
-            COUNT(CASE WHEN status = 'pending' AND receipt_filename IS NOT NULL AND receipt_filename != '' THEN 1 END) AS pending_receipts_count
+    // All-time verified rent collected & billed (matches Payment Method Donut & Unit Watchlist Collected 1-to-1)
+    $finCollectedStmt = $pdo->query("
+        SELECT
+            ROUND(COALESCE(SUM(CASE WHEN status != 'pending_setup' AND COALESCE(payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(amount_due, 0) ELSE 0 END), 0)::numeric, 2) AS total_receivables_billed,
+            ROUND(COALESCE(SUM(CASE WHEN status = 'approved' THEN COALESCE(CASE WHEN COALESCE(amount_paid, 0) > 0 THEN amount_paid ELSE COALESCE(amount_due, 0) END, 0) ELSE 0 END), 0)::numeric, 2) AS total_revenue_collected,
+            COUNT(CASE WHEN status = 'approved' THEN 1 END) AS paid_payments_count
         FROM payments
     ");
-    $finKpis = $finStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+    $finCollected = $finCollectedStmt->fetch(PDO::FETCH_ASSOC) ?: [];
 
-    $totalBilled = (float)($finKpis['total_receivables_billed'] ?? 0);
-    $totalCollected = (float)($finKpis['total_revenue_collected'] ?? 0);
-    $totalOutstanding = (float)($finKpis['total_outstanding_balance'] ?? 0);
-    $overallEfficiency = $totalBilled > 0 ? round(($totalCollected / $totalBilled) * 100, 2) : 0.0;
-    $paidPaymentsCount = (int)($finKpis['paid_payments_count'] ?? 0);
-    $unpaidPaymentsCount = (int)($finKpis['unpaid_payments_count'] ?? 0);
-    $pendingReceiptsCount = (int)($finKpis['pending_receipts_count'] ?? 0);
+    // Active-tenant unpaid balance & pending receipt counts (per-tenant max(0, billed - verified_paid) guardrail)
+    $finActiveUnpaidStmt = $pdo->query("
+        SELECT
+            ROUND(COALESCE(SUM(GREATEST(0, tb.tenant_billed - tb.tenant_verified_paid)), 0)::numeric, 2) AS total_outstanding_balance,
+            COALESCE(SUM(CASE WHEN (tb.tenant_billed - tb.tenant_verified_paid) > 0.01 THEN tb.unpaid_payments_count ELSE 0 END), 0) AS unpaid_payments_count,
+            COALESCE(SUM(tb.pending_receipts_count), 0) AS pending_receipts_count
+        FROM (
+            SELECT
+                p.tenant_id,
+                COALESCE(SUM(CASE WHEN p.status != 'pending_setup' AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(p.amount_due, 0) ELSE 0 END), 0) AS tenant_billed,
+                COALESCE(SUM(CASE WHEN p.status = 'approved' THEN COALESCE(CASE WHEN COALESCE(p.amount_paid, 0) > 0 THEN p.amount_paid ELSE COALESCE(p.amount_due, 0) END, 0) ELSE 0 END), 0) AS tenant_verified_paid,
+                COUNT(CASE WHEN p.status NOT IN ('approved', 'pending_setup') AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment' THEN 1 END) AS unpaid_payments_count,
+                COUNT(CASE WHEN p.status = 'pending' AND p.receipt_filename IS NOT NULL AND p.receipt_filename != '' THEN 1 END) AS pending_receipts_count
+            FROM payments p
+            JOIN users usr ON p.tenant_id = usr.id
+            WHERE usr.role = 'tenant'
+              AND usr.is_active = TRUE
+              AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
+              AND usr.deleted_at IS NULL
+            GROUP BY p.tenant_id
+        ) tb
+    ");
+    $finActiveUnpaid = $finActiveUnpaidStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+    $totalBilled = (float)($finCollected['total_receivables_billed'] ?? 0);
+    $totalCollected = (float)($finCollected['total_revenue_collected'] ?? 0);
+    $totalOutstanding = (float)($finActiveUnpaid['total_outstanding_balance'] ?? 0);
+    $overallEfficiency = $totalBilled > 0 ? round(min(100.0, ($totalCollected / $totalBilled) * 100), 1) : 0.0;
+    $paidPaymentsCount = (int)($finCollected['paid_payments_count'] ?? 0);
+    $unpaidPaymentsCount = (int)($finActiveUnpaid['unpaid_payments_count'] ?? 0);
+    $pendingReceiptsCount = (int)($finActiveUnpaid['pending_receipts_count'] ?? 0);
 
     // =========================================================================
     // 4. MAINTENANCE REQUEST VOLUME METRICS (COUNTS ONLY — NO EXPENSE DEDUCTIONS)
@@ -91,8 +118,8 @@ try {
     $maintKpiStmt = $pdo->query("
         SELECT 
             COUNT(id) AS total_tickets_logged,
-            SUM(CASE WHEN LOWER(status) IN ('open', 'pending', 'in_progress', 'on-going', 'ongoing') THEN 1 ELSE 0 END) AS active_tickets,
-            SUM(CASE WHEN LOWER(status) IN ('resolved', 'closed', 'done') THEN 1 ELSE 0 END) AS resolved_tickets
+            SUM(CASE WHEN LOWER(TRIM(status)) NOT IN ('done', 'resolved', 'closed', 'completed') THEN 1 ELSE 0 END) AS active_tickets,
+            SUM(CASE WHEN LOWER(TRIM(status)) IN ('done', 'resolved', 'closed', 'completed') THEN 1 ELSE 0 END) AS resolved_tickets
         FROM maintenance_tickets
     ");
     $maintKpis = $maintKpiStmt->fetch(PDO::FETCH_ASSOC) ?: [];
@@ -153,14 +180,9 @@ try {
     $monthlyStmt = $pdo->query("
         SELECT 
             TO_CHAR(billing_cycle::date, 'YYYY-MM') AS month_key,
-            ROUND(SUM(amount_due)::numeric, 2) AS billed_rent,
-            ROUND(SUM(CASE WHEN status = 'approved' THEN amount_paid ELSE 0 END)::numeric, 2) AS collected_rent,
-            ROUND(SUM(CASE WHEN status != 'approved' THEN (amount_due - COALESCE(amount_paid, 0)) ELSE 0 END)::numeric, 2) AS outstanding_balance,
-            CASE 
-                WHEN SUM(amount_due) > 0 
-                THEN ROUND(((SUM(CASE WHEN status = 'approved' THEN amount_paid ELSE 0 END) / SUM(amount_due)) * 100)::numeric, 2) 
-                ELSE 0.00 
-            END AS collection_efficiency_percentage
+            ROUND(SUM(CASE WHEN COALESCE(payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(amount_due, 0) ELSE 0 END)::numeric, 2) AS billed_rent,
+            ROUND(SUM(CASE WHEN status = 'approved' THEN COALESCE(CASE WHEN COALESCE(amount_paid, 0) > 0 THEN amount_paid ELSE COALESCE(amount_due, 0) END, 0) ELSE 0 END)::numeric, 2) AS collected_rent,
+            ROUND(GREATEST(0, SUM(CASE WHEN status != 'approved' AND COALESCE(payment_type, 'Rent') != 'Advance Payment' THEN (COALESCE(amount_due, 0) - COALESCE(amount_paid, 0)) ELSE 0 END))::numeric, 2) AS outstanding_balance
         FROM payments
         WHERE billing_cycle IS NOT NULL AND status != 'pending_setup'
         GROUP BY TO_CHAR(billing_cycle::date, 'YYYY-MM')
@@ -174,13 +196,42 @@ try {
         $row['billed_rent'] = (float)$row['billed_rent'];
         $row['collected_rent'] = (float)$row['collected_rent'];
         $row['outstanding_balance'] = (float)$row['outstanding_balance'];
-        $row['collection_efficiency_percentage'] = (float)$row['collection_efficiency_percentage'];
+        $row['collection_efficiency_percentage'] = $row['billed_rent'] > 0
+            ? round(min(100.0, ($row['collected_rent'] / $row['billed_rent']) * 100), 2)
+            : ($row['collected_rent'] > 0 ? 100.0 : 0.0);
     }
     unset($row);
 
     // =========================================================================
     // PILLAR 2: DIAGNOSTIC ANALYTICS (UNIT PERFORMANCE & REQUEST BREAKDOWN BY COUNT — NO COST FIGURES)
     // =========================================================================
+    $unitPayStmt = $pdo->query("
+        SELECT
+            tu.resolved_unit_id,
+            ROUND(COALESCE(SUM(tu.tenant_collected), 0)::numeric, 2) AS unit_collected_rent,
+            ROUND(COALESCE(SUM(CASE WHEN tu.is_active_tenant = 1 THEN GREATEST(0, tu.tenant_billed - tu.tenant_collected) ELSE 0 END), 0)::numeric, 2) AS unit_unpaid_rent
+        FROM (
+            SELECT
+                p.tenant_id,
+                COALESCE(p.unit_id, usr.unit_id) AS resolved_unit_id,
+                MAX(CASE WHEN usr.role = 'tenant' AND usr.is_active = TRUE AND (usr.is_archived = FALSE OR usr.is_archived IS NULL) AND usr.deleted_at IS NULL THEN 1 ELSE 0 END) AS is_active_tenant,
+                COALESCE(SUM(CASE WHEN p.status = 'approved' THEN COALESCE(CASE WHEN COALESCE(p.amount_paid, 0) > 0 THEN p.amount_paid ELSE COALESCE(p.amount_due, 0) END, 0) ELSE 0 END), 0) AS tenant_collected,
+                COALESCE(SUM(CASE WHEN p.status != 'pending_setup' AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(p.amount_due, 0) ELSE 0 END), 0) AS tenant_billed
+            FROM payments p
+            LEFT JOIN users usr ON p.tenant_id = usr.id
+            GROUP BY p.tenant_id, COALESCE(p.unit_id, usr.unit_id)
+        ) tu
+        GROUP BY tu.resolved_unit_id
+    ");
+    $unitPayMap = [];
+    foreach ($unitPayStmt->fetchAll(PDO::FETCH_ASSOC) as $upRow) {
+        $uKey = isset($upRow['resolved_unit_id']) ? (int)$upRow['resolved_unit_id'] : 0;
+        $unitPayMap[$uKey] = [
+            'collected' => (float)($upRow['unit_collected_rent'] ?? 0),
+            'unpaid' => (float)($upRow['unit_unpaid_rent'] ?? 0)
+        ];
+    }
+
     $unitMaintStmt = $pdo->query("
         SELECT 
             u.id AS unit_id,
@@ -188,17 +239,7 @@ try {
             u.monthly_rent,
             u.status AS unit_status,
             COUNT(mt.id) AS ticket_count,
-            COALESCE(SUM(CASE WHEN LOWER(mt.status) IN ('open', 'pending', 'in_progress', 'on-going', 'ongoing') THEN 1 ELSE 0 END), 0) AS open_tickets,
-            COALESCE((
-                SELECT ROUND(SUM(p.amount_paid)::numeric, 2)
-                FROM payments p
-                WHERE p.unit_id = u.id AND p.status = 'approved'
-            ), 0.00) AS unit_collected_rent,
-            COALESCE((
-                SELECT ROUND(SUM(GREATEST(0, p.amount_due - COALESCE(p.amount_paid, 0)))::numeric, 2)
-                FROM payments p
-                WHERE p.unit_id = u.id AND p.status NOT IN ('approved', 'pending_setup') AND p.amount_due IS NOT NULL
-            ), 0.00) AS unit_unpaid_rent
+            COALESCE(SUM(CASE WHEN mt.id IS NOT NULL AND LOWER(TRIM(mt.status)) NOT IN ('done', 'resolved', 'closed', 'completed') THEN 1 ELSE 0 END), 0) AS open_tickets
         FROM units u
         LEFT JOIN maintenance_tickets mt ON mt.unit_id = u.id
         GROUP BY u.id, u.unit_number, u.monthly_rent, u.status
@@ -207,9 +248,15 @@ try {
     $unitMaintenance = $unitMaintStmt->fetchAll(PDO::FETCH_ASSOC);
 
     $unitHealthIndex = [];
+    $matchedCollectedTotal = 0.0;
+    $matchedUnpaidTotal = 0.0;
     foreach ($unitMaintenance as &$um) {
-        $unitCollected = (float)$um['unit_collected_rent'];
-        $unitUnpaid = (float)$um['unit_unpaid_rent'];
+        $uId = (int)$um['unit_id'];
+        $unitCollected = round((float)($unitPayMap[$uId]['collected'] ?? 0.0), 2);
+        $unitUnpaid = round((float)($unitPayMap[$uId]['unpaid'] ?? 0.0), 2);
+        $matchedCollectedTotal += $unitCollected;
+        $matchedUnpaidTotal += $unitUnpaid;
+
         $ticketCount = (int)$um['ticket_count'];
         $openUnitTickets = (int)$um['open_tickets'];
 
@@ -235,7 +282,7 @@ try {
         $um['request_share_pct'] = $requestSharePct;
 
         $unitHealthIndex[] = [
-            'unit_id' => (int)$um['unit_id'],
+            'unit_id' => $uId,
             'unit_number' => $um['unit_number'],
             'monthly_rent' => (float)$um['monthly_rent'],
             'unit_status' => $um['unit_status'],
@@ -249,6 +296,25 @@ try {
         ];
     }
     unset($um);
+
+    // Ensure 1-to-1 sum parity between Unit Collection & Total Rent Collected KPI if any legacy/unlinked row exists
+    $unassignedCollected = round($totalCollected - $matchedCollectedTotal, 2);
+    $unassignedUnpaid = round(max(0.0, $totalOutstanding - $matchedUnpaidTotal), 2);
+    if (abs($unassignedCollected) >= 0.01 || $unassignedUnpaid >= 0.01) {
+        $unitHealthIndex[] = [
+            'unit_id' => 0,
+            'unit_number' => 'Other / Historical',
+            'monthly_rent' => 0.0,
+            'unit_status' => 'historical',
+            'ticket_count' => 0,
+            'open_tickets' => 0,
+            'unit_collected_rent' => $unassignedCollected,
+            'unit_unpaid_rent' => $unassignedUnpaid,
+            'request_share_pct' => 0.0,
+            'health_score' => $unassignedUnpaid > 0 ? 75 : 100,
+            'health_tier' => $unassignedUnpaid > 0 ? 'monitor' : 'healthy'
+        ];
+    }
 
     // 7B. Payment Method Breakdown (Approved / Verified Payments Only)
     $pmMethodStmt = $pdo->query("
@@ -312,9 +378,6 @@ try {
     unset($pmb);
 
     // 7C. Overdue Aging Analysis (1-7, 8-14, 15-30, 30+ Days Late using Asia/Manila)
-    $manilaTz = new DateTimeZone('Asia/Manila');
-    $manilaNow = new DateTimeImmutable('now', $manilaTz);
-    $todayMidnight = DateTimeImmutable::createFromFormat('!Y-m-d', $manilaNow->format('Y-m-d'), $manilaTz);
 
     $agingBuckets = [
         '1-7' => [
@@ -351,6 +414,23 @@ try {
         ]
     ];
 
+    // Per-tenant net owed guardrail: max(0, billed - verified_paid) per tenant
+    $tenantNetOwedStmt = $pdo->query("
+        SELECT
+            p.tenant_id,
+            GREATEST(
+                0,
+                COALESCE(SUM(CASE WHEN p.status != 'pending_setup' AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(p.amount_due, 0) ELSE 0 END), 0)
+                - COALESCE(SUM(CASE WHEN p.status = 'approved' THEN COALESCE(CASE WHEN COALESCE(p.amount_paid, 0) > 0 THEN p.amount_paid ELSE COALESCE(p.amount_due, 0) END, 0) ELSE 0 END), 0)
+            ) AS net_owed
+        FROM payments p
+        GROUP BY p.tenant_id
+    ");
+    $tenantNetOwedMap = [];
+    foreach ($tenantNetOwedStmt->fetchAll(PDO::FETCH_ASSOC) as $tno) {
+        $tenantNetOwedMap[(int)$tno['tenant_id']] = round((float)($tno['net_owed'] ?? 0), 2);
+    }
+
     $agingStmt = $pdo->query("
         SELECT p.tenant_id, p.due_date, GREATEST(0, COALESCE(p.amount_due, 0) - COALESCE(p.amount_paid, 0)) AS balance
         FROM payments p
@@ -360,8 +440,10 @@ try {
           AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
           AND usr.deleted_at IS NULL
           AND p.status NOT IN ('approved', 'pending_setup')
+          AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment'
           AND p.due_date IS NOT NULL
           AND GREATEST(0, COALESCE(p.amount_due, 0) - COALESCE(p.amount_paid, 0)) > 0.01
+        ORDER BY p.due_date ASC, p.id ASC
     ");
     $agingRows = $agingStmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -370,6 +452,11 @@ try {
     $allOverdueTenantIds = [];
 
     foreach ($agingRows as $ar) {
+        $tid = (int)$ar['tenant_id'];
+        $remainingTenantOwed = $tenantNetOwedMap[$tid] ?? 0.0;
+        if ($remainingTenantOwed <= 0.01) {
+            continue;
+        }
         $dueTs = strtotime((string)($ar['due_date'] ?? ''));
         if ($dueTs === false || !$todayMidnight) {
             continue;
@@ -384,8 +471,8 @@ try {
         }
 
         $bucketKey = $daysLate <= 7 ? '1-7' : ($daysLate <= 14 ? '8-14' : ($daysLate <= 30 ? '15-30' : '30+'));
-        $bal = (float)$ar['balance'];
-        $tid = (int)$ar['tenant_id'];
+        $bal = min((float)$ar['balance'], $remainingTenantOwed);
+        $tenantNetOwedMap[$tid] = round($remainingTenantOwed - $bal, 2);
 
         $agingBuckets[$bucketKey]['unpaid_amount'] += $bal;
         $agingBuckets[$bucketKey]['bills_count']++;
@@ -493,16 +580,22 @@ try {
     //   B) TENANT DELINQUENCY / DEFAULT RISK SCORING
     // =========================================================================
 
-    // A) Next-Month Cash Flow Forecast based on current occupancy, parking add-ons, and historical collection rate
+    // A) Next-Month Cash Flow Forecast based on live occupied units, active leases, active parking/add-ons, and real collection rate %
     $occRentStmt = $pdo->query("
-        SELECT 
-            COALESCE(SUM(COALESCE(usr.monthly_rent, u.monthly_rent)), 0) AS occupied_rent_potential
-        FROM units u
-        JOIN users usr ON usr.unit_id = u.id
-        WHERE usr.role = 'tenant'
-          AND usr.is_active = TRUE
-          AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
-          AND usr.deleted_at IS NULL
+        SELECT COALESCE(SUM(unit_occ.unit_rent), 0) AS occupied_rent_potential
+        FROM (
+            SELECT
+                u.id,
+                COALESCE(MAX(usr.monthly_rent), u.monthly_rent, 0) AS unit_rent
+            FROM units u
+            JOIN users usr ON usr.unit_id = u.id
+            WHERE usr.role = 'tenant'
+              AND usr.is_active = TRUE
+              AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
+              AND usr.deleted_at IS NULL
+              AND LOWER(COALESCE(usr.rental_status, 'active')) NOT IN ('moved_out', 'moved out', 'archived')
+            GROUP BY u.id, u.monthly_rent
+        ) unit_occ
     ");
     $occupiedRentPotential = (float)($occRentStmt->fetchColumn() ?: 0.0);
 
@@ -516,6 +609,7 @@ try {
               AND usr.is_active = TRUE
               AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
               AND usr.deleted_at IS NULL
+              AND LOWER(COALESCE(usr.rental_status, 'active')) NOT IN ('moved_out', 'moved out', 'archived')
         )
     ");
     $vacantUnitOpportunity = (float)($vacantRentStmt->fetchColumn() ?: 0.0);
@@ -524,10 +618,27 @@ try {
     $parkingVacantOpportunity = 0.0;
     try {
         $spaceStmt = $pdo->query("
-            SELECT 
-                COALESCE(SUM(CASE WHEN status = 'occupied' AND assigned_tenant_id IS NOT NULL THEN monthly_fee ELSE 0 END), 0) AS occupied_addons,
-                COALESCE(SUM(CASE WHEN status = 'available' OR assigned_tenant_id IS NULL THEN monthly_fee ELSE 0 END), 0) AS available_addons
-            FROM additional_spaces
+            SELECT
+                COALESCE(SUM(CASE
+                    WHEN s.status = 'occupied'
+                     AND s.assigned_tenant_id IS NOT NULL
+                     AND su.id IS NOT NULL
+                     AND su.is_active = TRUE
+                     AND (su.is_archived = FALSE OR su.is_archived IS NULL)
+                     AND su.deleted_at IS NULL
+                     AND LOWER(COALESCE(su.rental_status, 'active')) NOT IN ('moved_out', 'moved out', 'archived')
+                    THEN s.monthly_fee ELSE 0 END), 0) AS occupied_addons,
+                COALESCE(SUM(CASE
+                    WHEN s.status = 'available'
+                      OR s.assigned_tenant_id IS NULL
+                      OR su.id IS NULL
+                      OR su.is_active = FALSE
+                      OR su.is_archived = TRUE
+                      OR su.deleted_at IS NOT NULL
+                      OR LOWER(COALESCE(su.rental_status, 'active')) IN ('moved_out', 'moved out', 'archived')
+                    THEN s.monthly_fee ELSE 0 END), 0) AS available_addons
+            FROM additional_spaces s
+            LEFT JOIN users su ON s.assigned_tenant_id = su.id
         ");
         $spaceRow = $spaceStmt->fetch(PDO::FETCH_ASSOC) ?: [];
         $parkingOccupiedPotential = (float)($spaceRow['occupied_addons'] ?? 0.0);
@@ -538,23 +649,16 @@ try {
 
     $grossScheduledInflow = round($occupiedRentPotential + $parkingOccupiedPotential, 2);
 
-    // Weighted historical collection realization rate (recent 3 months weighted higher if available)
-    $hasHistoricalBaseline = count($monthlyCollections) > 0 && $totalBilled > 0;
+    // Real historical Collection Rate % computed directly from live billed vs. verified rent records
+    $hasHistoricalBaseline = $totalBilled > 0;
     if ($hasHistoricalBaseline) {
-        $recentSlice = array_slice($monthlyCollections, -3);
-        $weightSum = 0.0;
-        $weightedEffSum = 0.0;
+        $historicalCollectionFactorPct = round(max(0.0, min(100.0, ($totalCollected / $totalBilled) * 100)), 1);
         $collectedSum = 0.0;
-        foreach ($recentSlice as $idx => $m) {
-            $w = (float)($idx + 1); // recency weights 1, 2, 3
-            $weightedEffSum += ((float)$m['collection_efficiency_percentage']) * $w;
-            $weightSum += $w;
+        $recentSlice = array_slice($monthlyCollections, -3);
+        foreach ($recentSlice as $m) {
             $collectedSum += (float)$m['collected_rent'];
         }
-        $trendEfficiency = $weightSum > 0 ? ($weightedEffSum / $weightSum) : $overallEfficiency;
-        $historicalCollectionFactorPct = round(($trendEfficiency * 0.65) + ($onTimeRatePct * 0.35), 1);
-        $historicalCollectionFactorPct = max(0.0, min(100.0, $historicalCollectionFactorPct));
-        $historicalAvgCollected = round($collectedSum / count($recentSlice), 2);
+        $historicalAvgCollected = count($recentSlice) > 0 ? round($collectedSum / count($recentSlice), 2) : 0.0;
     } else {
         $historicalCollectionFactorPct = $grossScheduledInflow > 0 ? 100.0 : 0.0;
         $historicalAvgCollected = 0.0;
@@ -568,7 +672,7 @@ try {
         ? round($grossScheduledInflow * ($conservativeFactorPct / 100), 2)
         : $expectedNextMonthInflow;
 
-    $nextMonthObj = new DateTime('first day of next month');
+    $nextMonthObj = $manilaNow->modify('first day of next month');
     $forecastMonthLabel = $nextMonthObj->format('M Y');
 
     $cashFlowForecast = [
@@ -593,19 +697,23 @@ try {
             usr.id AS tenant_id,
             usr.name AS tenant_name,
             COALESCE(u.unit_number, 'Unassigned') AS unit_number,
-            COALESCE(usr.monthly_rent, u.monthly_rent, 3000.00) AS monthly_rent,
-            COUNT(CASE WHEN p.status != 'pending_setup' THEN 1 END) AS total_bills,
-            COALESCE(SUM(CASE WHEN p.status NOT IN ('approved', 'pending_setup') AND p.amount_due IS NOT NULL THEN GREATEST(0, p.amount_due - COALESCE(p.amount_paid, 0)) ELSE 0 END), 0) AS unpaid_balance,
-            COUNT(CASE WHEN p.status = 'overdue' OR (p.status IN ('unpaid', 'pending', 'rejected') AND p.due_date IS NOT NULL AND p.due_date < CURRENT_DATE) THEN 1 END) AS overdue_bills_count,
-            COUNT(CASE WHEN p.due_date IS NOT NULL AND (
+            COALESCE(usr.monthly_rent, u.monthly_rent, 0) AS monthly_rent,
+            COUNT(CASE WHEN p.status != 'pending_setup' AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment' THEN 1 END) AS total_bills,
+            GREATEST(
+                0,
+                COALESCE(SUM(CASE WHEN p.status != 'pending_setup' AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(p.amount_due, 0) ELSE 0 END), 0)
+                - COALESCE(SUM(CASE WHEN p.status = 'approved' THEN COALESCE(CASE WHEN COALESCE(p.amount_paid, 0) > 0 THEN p.amount_paid ELSE COALESCE(p.amount_due, 0) END, 0) ELSE 0 END), 0)
+            ) AS unpaid_balance,
+            COUNT(CASE WHEN COALESCE(p.payment_type, 'Rent') != 'Advance Payment' AND (p.status = 'overdue' OR (p.status IN ('unpaid', 'pending', 'rejected') AND p.due_date IS NOT NULL AND p.due_date < CURRENT_DATE)) THEN 1 END) AS overdue_bills_count,
+            COUNT(CASE WHEN COALESCE(p.payment_type, 'Rent') != 'Advance Payment' AND p.due_date IS NOT NULL AND (
                 (p.status = 'approved' AND COALESCE(p.payment_date, p.verified_at::date) > p.due_date)
                 OR p.status = 'overdue'
                 OR (p.status IN ('unpaid', 'pending', 'rejected') AND p.due_date < CURRENT_DATE)
             ) THEN 1 END) AS late_payments_count,
             COALESCE(ROUND(AVG(CASE 
-                WHEN p.due_date IS NOT NULL AND p.status = 'approved' AND COALESCE(p.payment_date, p.verified_at::date) > p.due_date
+                WHEN COALESCE(p.payment_type, 'Rent') != 'Advance Payment' AND p.due_date IS NOT NULL AND p.status = 'approved' AND COALESCE(p.payment_date, p.verified_at::date) > p.due_date
                     THEN (COALESCE(p.payment_date, p.verified_at::date) - p.due_date)
-                WHEN p.due_date IS NOT NULL AND p.status IN ('unpaid', 'pending', 'rejected', 'overdue') AND p.due_date < CURRENT_DATE
+                WHEN COALESCE(p.payment_type, 'Rent') != 'Advance Payment' AND p.due_date IS NOT NULL AND p.status IN ('unpaid', 'pending', 'rejected', 'overdue') AND p.due_date < CURRENT_DATE
                     THEN (CURRENT_DATE - p.due_date)
                 ELSE NULL
             END)::numeric, 1), 0) AS avg_days_late,
@@ -618,6 +726,7 @@ try {
           AND usr.is_active = TRUE
           AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
           AND usr.deleted_at IS NULL
+          AND LOWER(COALESCE(usr.rental_status, 'active')) NOT IN ('moved_out', 'moved out', 'archived')
         GROUP BY usr.id, usr.name, u.unit_number, usr.monthly_rent, u.monthly_rent
         ORDER BY usr.name ASC
     ");
@@ -700,8 +809,8 @@ try {
     // =========================================================================
     $smartInsights = [];
 
-    // Rule 1: High-Risk / Overdue Tenants -> Direct owner unpaid notice
-    $highRiskTenants = array_values(array_filter($tenantRiskScores, static fn($t) => $t['risk_tier'] === 'High' || $t['overdue_bills_count'] > 0));
+    // Rule 1: High-Risk / Overdue Tenants -> Direct owner unpaid notice (strictly positive net owed > 0)
+    $highRiskTenants = array_values(array_filter($tenantRiskScores, static fn($t) => $t['unpaid_balance'] > 0.01 && ($t['risk_tier'] === 'High' || $t['overdue_bills_count'] > 0)));
     if (count($highRiskTenants) > 0) {
         $topRisk = $highRiskTenants[0];
         $balText = number_format((float)$topRisk['unpaid_balance'], 2);
@@ -736,8 +845,8 @@ try {
         ];
     }
 
-    // Rule 3: Unit Maintenance Watchlist Inspection Suggestion (by open/frequent request count only)
-    $problemUnits = array_values(array_filter($unitHealthIndex, static fn($uh) => $uh['open_tickets'] > 0 || $uh['health_tier'] === 'problematic'));
+    // Rule 3: Unit Maintenance Watchlist Inspection Suggestion (real physical units with >0 open requests)
+    $problemUnits = array_values(array_filter($unitHealthIndex, static fn($uh) => (int)($uh['unit_id'] ?? 0) > 0 && (int)($uh['open_tickets'] ?? 0) > 0));
     if (count($problemUnits) > 0) {
         $pu = $problemUnits[0];
         $smartInsights[] = [
@@ -800,8 +909,8 @@ try {
     $diagnosticAlerts = [];
 
     $overdueStmt = $pdo->query("
-        SELECT DISTINCT p.id, p.billing_cycle, p.due_date, p.amount_due, p.amount_paid, p.status, 
-               (p.amount_due - COALESCE(p.amount_paid, 0)) AS balance,
+        SELECT DISTINCT p.id, p.tenant_id, p.billing_cycle, p.due_date, p.amount_due, p.amount_paid, p.status, 
+               GREATEST(0, p.amount_due - COALESCE(p.amount_paid, 0)) AS balance,
                u.unit_number, usr.name AS tenant_name
         FROM payments p
         JOIN units u ON p.unit_id = u.id
@@ -809,6 +918,8 @@ try {
         WHERE usr.is_active = TRUE
           AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
           AND usr.deleted_at IS NULL
+          AND LOWER(COALESCE(usr.rental_status, 'active')) NOT IN ('moved_out', 'moved out', 'archived')
+          AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment'
           AND (
             p.status IN ('rejected', 'overdue') 
             OR (p.status = 'pending' AND p.due_date < CURRENT_DATE AND COALESCE(p.amount_paid, 0) < p.amount_due)
@@ -819,6 +930,10 @@ try {
     $overdues = $overdueStmt->fetchAll(PDO::FETCH_ASSOC);
 
     foreach ($overdues as $ov) {
+        $ovTid = (int)($ov['tenant_id'] ?? 0);
+        if (($tenantNetOwedMap[$ovTid] ?? 0.0) <= 0.01) {
+            continue;
+        }
         $dateObj = DateTime::createFromFormat('!Y-m-d', (string)$ov['billing_cycle']);
         $cycle = $dateObj ? $dateObj->format('M Y') : $ov['billing_cycle'];
         $formattedBalance = number_format((float)$ov['balance'], 2);
@@ -836,7 +951,8 @@ try {
     // =========================================================================
     $response = [
         'status' => 'success',
-        'generated_at' => date('c'),
+        'generated_at' => $manilaNow->format('c'),
+        'current_month_key' => $currentManilaMonthKey,
         'kpis' => [
             'units' => [
                 'total_units' => $totalUnits,

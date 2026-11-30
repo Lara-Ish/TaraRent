@@ -127,11 +127,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
 
     // 2. Capture all $_POST variables
     $amount = (float)($_POST['amount'] ?? 0.0);
-    $billingMonth = trim((string)($_POST['billing_month'] ?? ''));
+    $rawBillingMonth = trim((string)($_POST['billing_month'] ?? ''));
     $paymentMethod = trim((string)($_POST['payment_method'] ?? 'GCash'));
-    $payFor = trim((string)($_POST['pay_for'] ?? 'Rent'));
+    $paymentTypeInput = trim((string)($_POST['payment_type'] ?? ''));
     $referenceNumber = trim((string)($_POST['reference_number'] ?? ''));
     $targetPaymentId = (int)($_POST['payment_id'] ?? 0);
+
+    $isAdvancePayment = false;
+    if (stripos($rawBillingMonth, 'advance|') === 0) {
+        $isAdvancePayment = true;
+        $billingMonth = trim(substr($rawBillingMonth, strlen('advance|')));
+    } else {
+        $billingMonth = $rawBillingMonth;
+    }
+    if (strcasecmp($paymentTypeInput, 'Advance Payment') === 0) {
+        $isAdvancePayment = true;
+    }
 
     // Server-side numbers-only validation for Reference Number
     if ($referenceNumber !== '' && !preg_match('/^\d+$/', $referenceNumber)) {
@@ -157,14 +168,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
     $billingDay = TenantService::resolveBillingDay($user['move_in_date'] ?? null);
     $dueDate = TenantService::computeDueDateForCycle($billingCycle, $billingDay);
 
-    // Normalize payment type
+    // Determine payment type from selected Billing Month / target bill (no Pay for field required)
+    $existingTargetRow = null;
+    if (!$isAdvancePayment && $targetPaymentId > 0) {
+        $tLookupStmt = $pdo->prepare("SELECT id, payment_type, billing_cycle, due_date, base_rent_amount, additional_space_fee, amount_due FROM payments WHERE id = :id AND tenant_id = :tid LIMIT 1");
+        $tLookupStmt->execute([':id' => $targetPaymentId, ':tid' => $tenantId]);
+        $existingTargetRow = $tLookupStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+        if ($existingTargetRow && !empty($existingTargetRow['billing_cycle'])) {
+            $billingCycle = $existingTargetRow['billing_cycle'];
+        }
+        if ($existingTargetRow && !empty($existingTargetRow['due_date'])) {
+            $dueDate = $existingTargetRow['due_date'];
+        }
+    }
+
     $paymentType = 'Rent';
-    if ($payFor === 'Advance Deposit') {
+    if ($isAdvancePayment) {
+        $paymentType = 'Advance Payment';
+        $targetPaymentId = 0;
+    } elseif ($existingTargetRow && !empty($existingTargetRow['payment_type'])) {
+        $paymentType = (string)$existingTargetRow['payment_type'];
+    } elseif (strcasecmp($paymentTypeInput, 'Advance Deposit') === 0) {
         $paymentType = 'Advance Deposit';
-    } elseif ($payFor === 'Additional Space') {
+    } elseif (strcasecmp($paymentTypeInput, 'Additional Space') === 0) {
         $paymentType = 'Additional Space';
-    } elseif ($payFor === 'Monthly Rent' || $payFor === 'Rent') {
-        $paymentType = 'Rent';
     }
 
     // Embed reference number into payment_method string if supplied and not already present
@@ -173,9 +200,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
         $fullPaymentMethod = $paymentMethod . ' (Ref: ' . $referenceNumber . ')';
     }
 
-    // Determine base rent / amount due
+    // Determine base rent / amount due:
+    // - Advance Payment is a pre-payment credit (amount_due = 0.00 until the future bill is issued)
+    // - Paying an existing bill preserves its original amount_due so overpayments count toward credit
     $baseRent = (float)($unit['monthly_rent'] ?? 3000.00);
-    $amountDue = $amount > 0 ? $amount : $baseRent;
+    $extraSpaceFee = 0.00;
+    if ($isAdvancePayment) {
+        $amountDue = 0.00;
+    } elseif ($existingTargetRow && isset($existingTargetRow['amount_due']) && (float)$existingTargetRow['amount_due'] > 0) {
+        $amountDue = (float)$existingTargetRow['amount_due'];
+        $baseRent = isset($existingTargetRow['base_rent_amount']) && (float)$existingTargetRow['base_rent_amount'] > 0
+            ? (float)$existingTargetRow['base_rent_amount']
+            : $baseRent;
+        $extraSpaceFee = (float)($existingTargetRow['additional_space_fee'] ?? 0.00);
+    } else {
+        $amountDue = $amount > 0 ? $amount : $baseRent;
+    }
 
     // 3. File Upload Handling (Supabase Cloud Storage)
 
@@ -253,7 +293,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
                 :billing_cycle,
                 :due_date,
                 :base_rent_amount,
-                0.00,
+                :additional_space_fee,
                 :amount_due,
                 :amount_paid,
                 CURRENT_DATE,
@@ -271,8 +311,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
             ':payment_type'     => $paymentType,
             ':billing_cycle'    => $billingCycle,
             ':due_date'         => $dueDate,
-            ':base_rent_amount' => $baseRent,
-            ':amount_due'       => $amountDue,
+            ':base_rent_amount'     => $baseRent,
+            ':additional_space_fee' => $extraSpaceFee,
+            ':amount_due'           => $amountDue,
             ':amount_paid'      => $amount,
             ':payment_method'   => $fullPaymentMethod,
             ':receipt_filename' => $receiptFilename
@@ -344,10 +385,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (
     $tenantId = (int)$user['id'];
     $unitId = !empty($user['unit_id']) ? (int)$user['unit_id'] : (!empty($unit['id']) ? (int)$unit['id'] : 1);
 
-    // 2. Process $_POST data (request_category, request_specification, request_description)
-    $category = trim((string)($_POST['request_category'] ?? ($_POST['category'] ?? 'General Request')));
+    // 2. Process $_POST data (request_category, custom_request_type, request_specification, request_description)
+    $rawCategory = trim((string)($_POST['request_category'] ?? ($_POST['category'] ?? 'General Request')));
+    $customRequestType = trim((string)($_POST['custom_request_type'] ?? ($_POST['custom_category'] ?? '')));
     $specification = trim((string)($_POST['request_specification'] ?? ($_POST['specification'] ?? ($_POST['subject'] ?? 'Untitled Request'))));
     $description = trim((string)($_POST['request_description'] ?? ($_POST['description'] ?? ($_POST['details'] ?? ''))));
+
+    if (in_array(strtolower($rawCategory), ['others', 'other...', 'other'], true)) {
+        if ($customRequestType === '') {
+            if (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) || (isset($_SERVER['HTTP_ACCEPT']) && str_contains($_SERVER['HTTP_ACCEPT'], 'application/json'))) {
+                http_response_code(422);
+                header('Content-Type: application/json; charset=UTF-8');
+                echo json_encode(['status' => 'error', 'message' => 'Please specify the type of request for Others.']);
+                exit;
+            }
+            header('Location: tenant_portal.php?section=tenantReport&error=missing_custom_type');
+            exit;
+        }
+        $cleanCustom = preg_replace('/\s+/', ' ', $customRequestType);
+        $category = mb_substr('Others: ' . $cleanCustom, 0, 80);
+    } else {
+        $category = $rawCategory !== '' ? mb_substr($rawCategory, 0, 80) : 'General Request';
+    }
 
     if (empty($specification) || empty($description)) {
         if (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) || (isset($_SERVER['HTTP_ACCEPT']) && str_contains($_SERVER['HTTP_ACCEPT'], 'application/json'))) {
@@ -358,10 +417,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (
         }
         header('Location: tenant_portal.php?section=tenantReport&error=missing_fields');
         exit;
-    }
-
-    if ($category === '') {
-        $category = 'General Request';
     }
 
     // 3. Securely handle $_FILES upload for supporting document(s) (Supabase Cloud Storage + local fallback)
@@ -538,10 +593,13 @@ $allTenantPayments = $payQueryStmt->fetchAll();
 $myPayments = $allTenantPayments;
 $currentPayment = !empty($allTenantPayments) ? $allTenantPayments[0] : null;
 
-// Categorize payments, calculate outstanding rent balance, earliest due date, and unpaid ledger items
+// Categorize payments, calculate signed net rent balance (including advance credit), earliest due date, and unpaid ledger items
 $depositBill = null;
 $rentBill = null;
+$totalBilledDue = 0.00;
+$totalVerifiedPaid = 0.00;
 $tenantRentBalance = 0.00;
+$isCreditBalance = false;
 $unpaidBills = [];
 $earliestDueDate = null;
 $hasPendingPayment = false;
@@ -552,7 +610,8 @@ if (empty($allTenantPayments)) {
     $tenantRentBalance = (float)($unit['monthly_rent'] ?? 3000.00);
 } else {
     foreach ($allTenantPayments as $p) {
-        $pType = $p['payment_type'] ?? 'Rent';
+        $pType = trim((string)($p['payment_type'] ?? 'Rent'));
+        $pTypeLower = strtolower($pType);
         if ($pType === 'Advance Deposit' && !$depositBill) {
             $depositBill = $p;
         } elseif ($pType === 'Rent' && !$rentBill) {
@@ -565,26 +624,40 @@ if (empty($allTenantPayments)) {
         }
         $amtDue = (float)($p['amount_due'] ?? 0.0);
         $amtPaid = (float)($p['amount_paid'] ?? 0.0);
-        $remaining = max(0.0, $amtDue - $amtPaid);
 
-        if (in_array($pStatus, ['unpaid', 'overdue', 'rejected', 'pending_setup', 'pending'], true) || $remaining > 0.01) {
-            if ($remaining > 0.01) {
-                $tenantRentBalance += $remaining;
+        if ($pStatus !== 'pending_setup') {
+            if ($pTypeLower !== 'advance payment') {
+                $totalBilledDue += $amtDue;
             }
+            if ($pStatus === 'approved') {
+                $totalVerifiedPaid += ($amtPaid > 0 ? $amtPaid : $amtDue);
+            }
+        }
+
+        $rowRemaining = max(0.0, $amtDue - $amtPaid);
+        $isBillUnsettled = ($pTypeLower !== 'advance payment') && (
+            in_array($pStatus, ['unpaid', 'overdue', 'rejected', 'pending_setup'], true)
+            || ($pStatus === 'pending' && $rowRemaining > 0.01)
+            || ($pStatus !== 'approved' && $rowRemaining > 0.01)
+        );
+        if ($isBillUnsettled) {
             $unpaidBills[] = $p;
             if (!empty($p['due_date'])) {
                 if ($earliestDueDate === null || strtotime($p['due_date']) < strtotime($earliestDueDate)) {
                     $earliestDueDate = $p['due_date'];
                 }
             }
-            $hasUnpaidBalance = true;
         }
     }
-    if (!$depositBill || strtolower((string)($depositBill['status'] ?? '')) === 'unpaid') {
-        $hasUnpaidBalance = true;
-    }
-    if (!$rentBill || strtolower((string)($rentBill['status'] ?? '')) === 'unpaid') {
-        $hasUnpaidBalance = true;
+
+    // Remove max(0, ...) clamping so verified advance payments/overpayments show as positive credit (+₱X,XXX.XX)
+    $tenantRentBalance = round($totalBilledDue - $totalVerifiedPaid, 2);
+    $isCreditBalance = ($tenantRentBalance < -0.01);
+    $hasUnpaidBalance = ($tenantRentBalance > 0.01);
+
+    // If advance credit already covers all current bills, clear unpaidBills from the owed list
+    if (!$hasUnpaidBalance) {
+        $unpaidBills = [];
     }
 }
 
@@ -603,7 +676,16 @@ if ($hasPendingPayment) {
     $rentStatusDisplay = 'UNPAID';
 }
 
-$rentBalanceDisplay = number_format($tenantRentBalance, 2);
+if ($isCreditBalance) {
+    $rentBalanceDisplay = number_format(abs($tenantRentBalance), 2);
+    $formattedRentBalance = '+₱' . $rentBalanceDisplay;
+} elseif ($tenantRentBalance <= 0.01) {
+    $rentBalanceDisplay = '0.00';
+    $formattedRentBalance = '₱0.00';
+} else {
+    $rentBalanceDisplay = number_format($tenantRentBalance, 2);
+    $formattedRentBalance = '₱' . $rentBalanceDisplay;
+}
 
 $billingState = TenantService::resolveTenantBillingState($user, $allTenantPayments);
 $nextDueDateDisplay = $billingState['next_due_display'];
@@ -1025,6 +1107,14 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
     }
 
     /* Top-right Profile Pill: Always Proper Case & Full Name (Zero Ellipsis) */
+    body.tenant-portal-shell .owner-welcome-bar {
+      align-items: center;
+      margin-bottom: 18px;
+    }
+    body.tenant-portal-shell .dashboard-header-bar {
+      align-items: center;
+      margin-bottom: 18px;
+    }
     body.tenant-portal-shell .top-nav-bar {
       grid-template-columns: minmax(0, 1fr) minmax(160px, 420px) auto;
     }
@@ -1101,6 +1191,130 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         overflow-wrap: anywhere;
         line-height: 1.2;
         text-align: left;
+      }
+    }
+
+    /* Universal Search Grouping, Tracker Search Inputs & Claymorphic Pagination */
+    .global-search-group-label {
+      padding: 6px 12px 4px;
+      font-size: 10.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #8C6D43;
+      background: rgba(239, 227, 204, 0.45);
+      border-top: 1px solid rgba(140, 109, 67, 0.14);
+    }
+    .global-search-group-label:first-child {
+      border-top: none;
+    }
+    .rc-tracker-search-wrap {
+      position: relative;
+      min-width: 185px;
+      flex: 1 1 200px;
+      max-width: 280px;
+    }
+    .rc-tracker-search-input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 12px 7px 32px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #4A3728;
+      background: #FFFDF8;
+      border: 1px solid rgba(140, 109, 67, 0.35);
+      border-radius: 10px;
+      outline: none;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .rc-tracker-search-input:focus {
+      border-color: #8C6D43;
+      box-shadow: 0 0 0 3px rgba(181, 143, 83, 0.22);
+    }
+    .rc-tracker-search-icon {
+      width: 14px;
+      height: 14px;
+      position: absolute;
+      left: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: #8C6D43;
+      pointer-events: none;
+    }
+    .rc-pagination-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 16px;
+      padding: 12px 16px;
+      background: #FAF7F2;
+      border: 1px solid rgba(140, 109, 67, 0.28);
+      border-radius: 14px;
+    }
+    .rc-pagination-summary {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #6E5330;
+    }
+    .rc-pagination-controls {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .rc-page-btn {
+      min-width: 34px;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 10px;
+      border: 1px solid rgba(140, 109, 67, 0.34);
+      background: #FAF7F2;
+      color: #4A3728;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+    .rc-page-btn:hover:not(:disabled):not(.active) {
+      background: #EFE3CC;
+      border-color: #8C6D43;
+    }
+    .rc-page-btn.active {
+      background: #4A3728;
+      color: #FFFFFF;
+      border-color: #4A3728;
+      box-shadow: 0 3px 8px rgba(74, 55, 40, 0.26);
+    }
+    .rc-page-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .rc-page-ellipsis {
+      font-size: 12px;
+      font-weight: 700;
+      color: #8C6D43;
+      padding: 0 4px;
+    }
+    .rc-search-highlight {
+      outline: 2.5px solid #B58F53 !important;
+      background-color: #FFF6E0 !important;
+      box-shadow: 0 0 0 5px rgba(181, 143, 83, 0.28) !important;
+      transition: background-color 0.3s ease, box-shadow 0.3s ease;
+    }
+    @media (max-width: 768px) {
+      .rc-tracker-search-wrap {
+        max-width: 100%;
+        flex: 1 1 100%;
+      }
+      .rc-pagination-bar {
+        justify-content: center;
+        text-align: center;
+        padding: 10px 12px;
       }
     }
 
@@ -1543,7 +1757,6 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             <h1 class="owner-welcome-title">
               <span id="tenantGreetingPrefix"><?= htmlspecialchars($tenantGreetingText) ?></span>, <?= htmlspecialchars($tenantFirstName) ?>!
             </h1>
-            <p class="owner-welcome-sub">Resident Portal Overview — monitor your rent status, payment history, and maintenance requests.</p>
           </div>
           <div id="tenantLiveDateTime" class="owner-live-clock" aria-live="off"><?= htmlspecialchars($tenantClockDisplay) ?></div>
         </div>
@@ -1586,7 +1799,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             <div>
               <div class="kpi-value <?= $rentStatusCssClass ?>"><?= htmlspecialchars($rentStatusDisplay) ?></div>
               <div class="kpi-subtitle">
-                <span>Balance: ₱<?= $rentBalanceDisplay ?> ·</span>
+                <span>Balance: <strong style="<?= $isCreditBalance ? 'color: #15803D; font-weight: 800;' : 'font-weight: 700;' ?>"><?= $formattedRentBalance ?></strong> ·</span>
                 <button type="button" class="tenant-dash-card-link" onclick="switchTenantSection('tenantPayments', document.getElementById('navTenantPayments'))">Upload Now &rarr;</button>
               </div>
             </div>
@@ -1705,8 +1918,8 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   <span class="tenant-dash-pay-val">₱<?= number_format((float)($unit['monthly_rent'] ?? 0), 2) ?></span>
                 </div>
                 <div class="tenant-dash-pay-item">
-                  <span class="tenant-dash-pay-label">Outstanding Balance</span>
-                  <span class="tenant-dash-pay-val">₱<?= $rentBalanceDisplay ?></span>
+                  <span class="tenant-dash-pay-label"><?= $isCreditBalance ? 'Advance Credit Balance' : 'Outstanding Balance' ?></span>
+                  <span class="tenant-dash-pay-val"<?= $isCreditBalance ? ' style="color: #15803D; font-weight: 800;"' : '' ?>><?= $formattedRentBalance ?></span>
                 </div>
                 <div class="tenant-dash-pay-item">
                   <span class="tenant-dash-pay-label">Next Due Date</span>
@@ -1744,7 +1957,6 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         <div class="dashboard-header-bar">
           <div class="dashboard-title-group">
             <h1>Maintenance Requests</h1>
-            <p>Submit repair tickets for your unit and track resolution updates from property management</p>
           </div>
         </div>
 
@@ -1901,6 +2113,10 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
               <div class="rc-tracker-header-row">
                 <h2 class="text-2xl md:text-3xl font-black text-[#422B0B] m-0 tracking-wide text-center sm:text-left" style="color: #422B0B !important;">Track Maintenance Requests</h2>
                 <div class="rc-tracker-filter-group">
+                  <div class="rc-tracker-search-wrap">
+                    <input type="text" id="maintenanceTrackerSearchInput" class="rc-tracker-search-input" placeholder="Search #MT-ID, issue, category, date..." aria-label="Search maintenance requests">
+                    <i data-lucide="search" class="rc-tracker-search-icon" aria-hidden="true"></i>
+                  </div>
                   <label class="rc-tracker-filter-label" for="maintenanceTrackerStatusFilter">Status:</label>
                   <div class="rc-tracker-filter-select-wrap">
                     <select id="maintenanceTrackerStatusFilter" class="rc-tracker-filter-select" aria-label="Filter maintenance requests by status">
@@ -1940,8 +2156,15 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                       $tkFilterStatus = 'done';
                     }
                     $createdDateStr = !empty($tk['created_at']) ? date('M j, Y', strtotime($tk['created_at'])) : 'Recent';
+                    $tkCode = '#MT-' . str_pad((string)($tk['id'] ?? 0), 4, '0', STR_PAD_LEFT);
+                    $tkSearchHaystack = strtolower(trim($tkCode . ' MT-' . ($tk['id'] ?? 0) . ' ' . ($tk['title'] ?? '') . ' ' . $tkCategory . ' ' . ($tk['description'] ?? '') . ' ' . $tkStatus . ' ' . $createdDateStr));
                   ?>
-                  <div class="maintenance-track-card p-5 sm:p-6 rounded-2xl cursor-pointer transition-all" data-status="<?= htmlspecialchars($tkFilterStatus) ?>" onclick="openTenantTicketModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>)">
+                  <div class="maintenance-track-card p-5 sm:p-6 rounded-2xl cursor-pointer transition-all"
+                       id="tenant-ticket-card-<?= (int)($tk['id'] ?? 0) ?>"
+                       data-ticket-id="<?= (int)($tk['id'] ?? 0) ?>"
+                       data-status="<?= htmlspecialchars($tkFilterStatus) ?>"
+                       data-search="<?= htmlspecialchars($tkSearchHaystack) ?>"
+                       onclick="openTenantTicketModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>)">
                     <!-- Top Row: Title, Date, and Badges -->
                     <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                       <div>
@@ -1978,6 +2201,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   <?php endforeach; ?>
                 <?php endif; ?>
               </div>
+              <div id="maintenanceTrackerPagination" class="rc-pagination-bar" style="display: none;"></div>
               <div id="maintenanceTrackerFilterEmpty" class="rc-tracker-filter-empty" style="display: none;"></div>
             </div>
           </div>
@@ -2001,18 +2225,28 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             $allTenantPayments = $payQueryStmt->fetchAll();
         }
 
-        // If no unpaid bills exist in the ledger, create the next dynamic cycle entry so the form is always usable
-        if (empty($unpaidBills)) {
-            $dynamicState = isset($billingState) ? $billingState : TenantService::resolveTenantBillingState($user, $allTenantPayments);
-            $unpaidBills[] = [
-                'id' => 0,
-                'payment_type' => 'Rent',
-                'billing_cycle' => $dynamicState['next_billing_cycle'],
-                'due_date' => $dynamicState['next_due_date'],
-                'amount_due' => (float)($unit['monthly_rent'] ?? 3000.00),
-                'amount_paid' => 0.00,
-                'status' => 'unpaid'
-            ];
+        $dynamicState = isset($billingState) ? $billingState : TenantService::resolveTenantBillingState($user, $allTenantPayments);
+        $nextBillingCycle = (string)($dynamicState['next_billing_cycle'] ?? date('Y-m-01', strtotime('+1 month')));
+        $nextAdvanceRentAmount = round((float)($myTotalMonthlyRent ?? ($unit['monthly_rent'] ?? 3000.00)), 2);
+
+        // If unpaid rent bills exist, advance billing targets the month after the latest Rent cycle (or nextBillingCycle if newer)
+        $advanceBillingCycle = $nextBillingCycle;
+        if (!empty($unpaidBills)) {
+            $latestRentCycle = null;
+            foreach ($allTenantPayments as $ap) {
+                if (strcasecmp((string)($ap['payment_type'] ?? 'Rent'), 'Rent') === 0 && !empty($ap['billing_cycle'])) {
+                    $cNorm = date('Y-m-01', strtotime((string)$ap['billing_cycle']));
+                    if ($latestRentCycle === null || $cNorm > $latestRentCycle) {
+                        $latestRentCycle = $cNorm;
+                    }
+                }
+            }
+            if ($latestRentCycle !== null) {
+                $afterLatest = date('Y-m-01', strtotime($latestRentCycle . ' +1 month'));
+                if ($afterLatest > $advanceBillingCycle) {
+                    $advanceBillingCycle = $afterLatest;
+                }
+            }
         }
 
         $unitHeaderTitle = ucwords(strtolower(!empty($unit['unit_number']) ? $unit['unit_number'] : 'Unit 1')) . ' Payments';
@@ -2024,12 +2258,11 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           <div class="dashboard-header-bar">
             <div class="dashboard-title-group">
               <h1><?= htmlspecialchars($unitHeaderTitle) ?></h1>
-              <p>Upload proof of payment, inspect current dues, and track landlord verification history</p>
             </div>
             <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
-              <span class="owner-live-clock" style="display: inline-flex; align-items: center; gap: 6px;">
-                <span style="color: #8C6D43; font-weight: 700;">Balance:</span>
-                <strong style="color: #4A3728;">₱<?= $rentBalanceDisplay ?></strong>
+              <span class="owner-live-clock" style="display: inline-flex; align-items: center; gap: 6px;<?= $isCreditBalance ? ' border-color: rgba(22, 163, 74, 0.38); background: #F0FDF4;' : '' ?>">
+                <span style="color: <?= $isCreditBalance ? '#166534' : '#8C6D43' ?>; font-weight: 700;">Balance:</span>
+                <strong style="color: <?= $isCreditBalance ? '#15803D' : '#4A3728' ?>; font-weight: 800;"><?= $formattedRentBalance ?></strong>
               </span>
               <span class="owner-live-clock" style="display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                 <span style="color: #8C6D43; font-weight: 700;">Next Due:</span>
@@ -2186,17 +2419,31 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                     <span>
                       <?= $daysUntilDue === 0
                         ? 'Your current payment cycle is due today (' . htmlspecialchars($nextDueDateDisplay) . ').'
-                        : 'Next Due Date: ' . htmlspecialchars($nextDueDateDisplay) . ' (' . ($tenantRentBalance <= 0.01 ? 'Paid · Due in ' : 'Due in ') . $daysUntilDue . ' ' . ($daysUntilDue === 1 ? 'day' : 'days') . ').' ?>
+                        : 'Next Due Date: ' . htmlspecialchars($nextDueDateDisplay) . ' (' . ($isCreditBalance ? 'Paid in Advance (' . htmlspecialchars($formattedRentBalance) . ' credit) · Due in ' : ($tenantRentBalance <= 0.01 ? 'Paid · Due in ' : 'Due in ')) . $daysUntilDue . ' ' . ($daysUntilDue === 1 ? 'day' : 'days') . ').' ?>
                     </span>
                   </div>
                 <?php endif; ?>
 
                 <!-- Form: Multipart POST Form for Payment Proof Upload -->
+                <?php
+                $hasRealUnpaidBills = !empty($unpaidBills);
+                $defaultTargetPaymentId = $hasRealUnpaidBills ? (int)($unpaidBills[0]['id'] ?? 0) : 0;
+                $defaultPaymentType = $hasRealUnpaidBills
+                    ? (!empty($unpaidBills[0]['payment_type']) ? (string)$unpaidBills[0]['payment_type'] : 'Rent')
+                    : 'Advance Payment';
+                $initialPayAmount = $hasRealUnpaidBills
+                    ? max(0.0, (float)($unpaidBills[0]['amount_due'] ?? 0.0) - (float)($unpaidBills[0]['amount_paid'] ?? 0.0))
+                    : $nextAdvanceRentAmount;
+                if ($initialPayAmount <= 0.01) {
+                    $initialPayAmount = $nextAdvanceRentAmount;
+                }
+                ?>
                 <form id="paymentUploadForm" method="POST" action="tenant_portal.php?section=tenantPayments" enctype="multipart/form-data">
                   <input type="hidden" name="action" value="upload_payment_proof">
-                  <input type="hidden" id="payTargetPayment" name="payment_id" value="<?= !empty($unpaidBills[0]['id']) ? (int)$unpaidBills[0]['id'] : '0' ?>">
+                  <input type="hidden" id="payTargetPayment" name="payment_id" value="<?= $defaultTargetPaymentId ?>">
+                  <input type="hidden" id="payPaymentType" name="payment_type" value="<?= htmlspecialchars($defaultPaymentType) ?>">
 
-                  <!-- Grid for Form Fields -->
+                  <!-- Clean 2x2 Grid for Form Fields (Row 1: Billing Month | Payment Method; Row 2: Payment Amount | Reference Number) -->
                   <div class="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4 mb-6">
                     <!-- 1. Billing Month -->
                     <div>
@@ -2218,6 +2465,13 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                               <?= htmlspecialchars($cycleLabel) ?> – <?= htmlspecialchars($pType) ?> (Php <?= number_format(max(0.0, $dueAmt), 2) ?>)
                             </option>
                           <?php endforeach; ?>
+                          <option value="advance|<?= htmlspecialchars($advanceBillingCycle) ?>"
+                                  data-id="0"
+                                  data-type="Advance Payment"
+                                  data-amount="<?= number_format($nextAdvanceRentAmount, 2, '.', '') ?>"
+                                  <?= !$hasRealUnpaidBills ? 'selected' : '' ?>>
+                            Advance Payment — Next Billing (Php <?= number_format($nextAdvanceRentAmount, 2) ?>)
+                          </option>
                         </select>
                         <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3.5 text-[#7A6245]">
                           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 9l-7 7-7-7"></path></svg>
@@ -2241,33 +2495,14 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                       </div>
                     </div>
 
-                    <!-- 3. Pay for -->
-                    <div>
-                      <label for="payFor" class="block font-bold text-sm text-[#422B0B] mb-1.5" style="color: #422B0B !important;">Pay for:</label>
-                      <div class="relative">
-                        <select id="payFor" name="pay_for" class="w-full bg-[#FFFDF8] text-[#3E2723] font-bold text-sm px-4 py-2.5 rounded-xl border border-[#8C6D43]/60 shadow-md focus:outline-none focus:ring-2 focus:ring-[#5E3F12] appearance-none pr-10 cursor-pointer <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed' : '' ?>" <?= !$isTenantVerified ? 'disabled' : '' ?>>
-                          <option value="Rent" <?= (!empty($unpaidBills[0]['payment_type']) && $unpaidBills[0]['payment_type'] === 'Rent') ? 'selected' : '' ?>>Monthly Rent</option>
-                          <option value="Advance Deposit" <?= (!empty($unpaidBills[0]['payment_type']) && $unpaidBills[0]['payment_type'] === 'Advance Deposit') ? 'selected' : '' ?>>Advance Deposit</option>
-                          <option value="Additional Space">Additional Space</option>
-                        </select>
-                        <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3.5 text-[#7A6245]">
-                          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 9l-7 7-7-7"></path></svg>
-                        </div>
-                      </div>
-                    </div>
-
-                    <!-- 4. Payment Amount -->
+                    <!-- 3. Payment Amount -->
                     <div>
                       <label for="payAmount" class="block font-bold text-sm text-[#422B0B] mb-1.5" style="color: #422B0B !important;">Payment Amount (Php):</label>
-                      <?php
-                      $initialPayAmount = !empty($unpaidBills[0]) ? max(0.0, (float)$unpaidBills[0]['amount_due'] - (float)$unpaidBills[0]['amount_paid']) : 3000.00;
-                      if ($initialPayAmount <= 0.01) $initialPayAmount = 3000.00;
-                      ?>
                       <input type="number" step="0.01" min="1" name="amount" id="payAmount" required value="<?= number_format($initialPayAmount, 2, '.', '') ?>" placeholder="0.00" class="w-full bg-[#FFFDF8] text-[#3E2723] font-bold text-sm px-4 py-2.5 rounded-xl border border-[#8C6D43]/60 shadow-md placeholder-[#9A7B4F] focus:outline-none focus:ring-2 focus:ring-[#5E3F12] <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed' : '' ?>" <?= !$isTenantVerified ? 'disabled' : '' ?>>
                     </div>
 
-                    <!-- 5. Reference Number -->
-                    <div class="md:col-span-2">
+                    <!-- 4. Reference Number -->
+                    <div>
                       <label for="payReferenceNumber" class="block font-bold text-sm text-[#422B0B] mb-1.5" style="color: #422B0B !important;">Reference Number:</label>
                       <input type="text" id="payReferenceNumber" name="reference_number" inputmode="numeric" pattern="[0-9]+" autocomplete="off" placeholder="Enter reference number (numbers only, e.g. 083948857486783)" class="w-full bg-[#FFFDF8] text-[#3E2723] font-bold text-sm px-4 py-2.5 rounded-xl border border-[#8C6D43]/60 shadow-md placeholder-[#9A7B4F] focus:outline-none focus:ring-2 focus:ring-[#5E3F12] <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed' : '' ?>" <?= !$isTenantVerified ? 'disabled' : '' ?>>
                       <p id="payRefErrorMsg" class="text-xs font-bold text-red-600 mt-1 hidden" style="color: #dc2626;" role="alert">Reference number must contain numbers only.</p>
@@ -2311,6 +2546,10 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                     <p style="margin: 3px 0 0 0; font-size: 12.5px; font-weight: 500; color: #8C6D43;">Click any row to view transaction details and receipt proof</p>
                   </div>
                   <div class="rc-tracker-filter-group">
+                    <div class="rc-tracker-search-wrap">
+                      <input type="text" id="paymentTrackerSearchInput" class="rc-tracker-search-input" placeholder="Search ref no., method, amount, date..." aria-label="Search payments">
+                      <i data-lucide="search" class="rc-tracker-search-icon" aria-hidden="true"></i>
+                    </div>
                     <label class="rc-tracker-filter-label" for="paymentTrackerStatusFilter">Status:</label>
                     <div class="rc-tracker-filter-select-wrap">
                       <select id="paymentTrackerStatusFilter" class="rc-tracker-filter-select" aria-label="Filter payments by status">
@@ -2393,9 +2632,14 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                               $pillLabel = 'Rejected';
                               $pillClass = 'rc-status-pill--rejected';
                             }
+                              $pyCode = '#PAY-' . str_pad((string)($py['id'] ?? 0), 4, '0', STR_PAD_LEFT);
+                              $pySearchHaystack = strtolower(trim($pyCode . ' ' . $refDisplay . ' ' . $cycleText . ' ' . $payType . ' ' . $methodLabel . ' ' . $submitDate . ' ' . number_format($displayAmount, 2) . ' ' . $displayAmount . ' ' . $pillLabel));
                             ?>
                             <tr class="rc-unified-row"
+                                id="tenant-payment-row-<?= (int)($py['id'] ?? 0) ?>"
+                                data-payment-id="<?= (int)($py['id'] ?? 0) ?>"
                                 data-status="<?= htmlspecialchars(strtolower($pillLabel)) ?>"
+                                data-search="<?= htmlspecialchars($pySearchHaystack) ?>"
                                 role="button"
                                 tabindex="0"
                                 onclick="openTenantPaymentDetailsModal(<?= htmlspecialchars(json_encode($pyPayload), ENT_QUOTES, 'UTF-8') ?>)"
@@ -2428,6 +2672,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                     No payment records found yet. Submit your payment proof above to start tracking.
                   </div>
                 <?php endif; ?>
+                <div id="paymentTrackerPagination" class="rc-pagination-bar" style="display: none;"></div>
                 <div id="paymentTrackerFilterEmpty" class="rc-tracker-filter-empty" style="display: none;"></div>
               </div>
 
@@ -2441,8 +2686,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
       <section id="tenantReport" class="app-view-section">
         <div class="dashboard-header-bar">
           <div class="dashboard-title-group">
-            <h1>Tenant Requests</h1>
-            <p>Submit unit customization, pet, occupant, or approval requests and track owner decisions</p>
+            <h1>Tenant Reports</h1>
           </div>
         </div>
 
@@ -2452,8 +2696,8 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           $isReportTrackerActive = (isset($_GET['tab']) && $_GET['tab'] === 'tracker') || (isset($_GET['success']) && $_GET['success'] === 'report_submitted');
           ?>
           <!-- Top Tab Bar -->
-          <div class="maintenance-folder-tabs" role="tablist" aria-label="Approval Request Navigation">
-            <!-- Tab 1: Submit Request -->
+          <div class="maintenance-folder-tabs" role="tablist" aria-label="Report Navigation">
+            <!-- Tab 1: Submit Report -->
             <button
               type="button"
               id="tabBtnSubmit"
@@ -2463,7 +2707,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
               onclick="switchApprovalTab('submit')"
               class="maintenance-folder-tab <?= !$isReportTrackerActive ? 'active' : '' ?>">
               <i data-lucide="file-text" class="w-4 h-4"></i>
-              <span>Submit Request</span>
+              <span>Submit Report</span>
             </button>
 
             <!-- Tab 2: Status Tracker -->
@@ -2500,7 +2744,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
               <div class="mb-6 p-4 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 flex items-center justify-between gap-3 shadow-sm" role="alert">
                 <div class="flex items-center gap-3">
                   <i data-lucide="eye" class="w-5 h-5 text-amber-700 flex-shrink-0" aria-hidden="true"></i>
-                  <p class="font-bold text-xs sm:text-sm m-0">Viewing Mode: Verify your identity to submit new approval requests.</p>
+                  <p class="font-bold text-xs sm:text-sm m-0">Viewing Mode: Verify your identity to submit new reports.</p>
                 </div>
                 <button type="button" onclick="openModal('verifyAccountModal')" class="flex-shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[#4A3728] text-white hover:bg-[#382618] transition-colors cursor-pointer">
                   Verify Now
@@ -2513,12 +2757,13 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                 <!-- Form Layout: Two-Column Label & Input Grid -->
                 <div class="grid grid-cols-1 md:grid-cols-[180px_1fr] items-center gap-2 sm:gap-4">
                   <label for="requestCategory" class="font-bold text-sm text-[#422B0B]" style="color: #422B0B !important;">
-                    Request Category:
+                    Report Category:
                   </label>
                   <div class="relative">
                     <select
                       id="requestCategory"
                       name="request_category"
+                      onchange="handleRequestCategoryChange(this.value)"
                       required
                       <?= !$isTenantVerified ? 'disabled' : '' ?>
                       class="w-full appearance-none rounded-xl border border-[#8C6D43]/60
@@ -2526,7 +2771,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                              px-4 py-2.5 pr-10 shadow-sm
                              focus:outline-none focus:ring-2 focus:ring-[#5E3F12]
                              transition-colors cursor-pointer <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed' : '' ?>">
-                      <option value="" disabled selected hidden>Select a request category...</option>
+                      <option value="" disabled selected hidden>Select a report category...</option>
                       <option value="Unit Customization">Unit Customization</option>
                       <option value="Pet Addition">Pet Addition</option>
                       <option value="Appliance or Wi-Fi Installation">Appliance or Wi-Fi Installation</option>
@@ -2534,6 +2779,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                       <option value="Vehicle Parking Request">Vehicle Parking Request</option>
                       <option value="Move-Out or Lease Renewal Notice">Move-Out or Lease Renewal Notice</option>
                       <option value="Key Duplication or Replacement">Key Duplication or Replacement</option>
+                      <option value="Others">Others</option>
                     </select>
                     <div class="pointer-events-none absolute inset-y-0 right-3.5 flex items-center text-[#7A6245]">
                       <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
@@ -2543,10 +2789,29 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   </div>
                 </div>
 
-                <!-- Request Specification -->
+                <!-- Conditional Specify Report Type Row (Shown only when "Others" is selected) -->
+                <div id="customRequestTypeRow" class="grid grid-cols-1 md:grid-cols-[180px_1fr] items-center gap-2 sm:gap-4 hidden" style="display: none;">
+                  <label for="customRequestType" class="font-bold text-sm text-[#422B0B]" style="color: #422B0B !important;">
+                    Specify Report Type:
+                  </label>
+                  <input
+                    type="text"
+                    id="customRequestType"
+                    name="custom_request_type"
+                    placeholder="Please specify the type of report..."
+                    maxlength="60"
+                    <?= !$isTenantVerified ? 'disabled' : '' ?>
+                    class="w-full rounded-xl border border-[#8C6D43]/60
+                           bg-[#FFFDF8] text-[#302313] font-semibold text-sm
+                           px-4 py-2.5 placeholder-[#9C8262] shadow-sm
+                           focus:outline-none focus:ring-2 focus:ring-[#5E3F12]
+                           transition-colors <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed' : '' ?>">
+                </div>
+
+                <!-- Report Specification -->
                 <div class="grid grid-cols-1 md:grid-cols-[180px_1fr] items-center gap-2 sm:gap-4">
                   <label for="requestSpecification" class="font-bold text-sm text-[#422B0B]" style="color: #422B0B !important;">
-                    Request Specification:
+                    Report Specification:
                   </label>
                   <input
                     type="text"
@@ -2563,16 +2828,16 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                            transition-colors <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed' : '' ?>">
                 </div>
 
-                <!-- Describe your Request -->
+                <!-- Describe your Report -->
                 <div class="grid grid-cols-1 md:grid-cols-[180px_1fr] items-start gap-2 sm:gap-4">
                   <label for="requestDescription" class="font-bold text-sm text-[#422B0B] pt-2" style="color: #422B0B !important;">
-                    Describe your Request:
+                    Describe your Report:
                   </label>
                   <textarea
                     id="requestDescription"
                     name="request_description"
                     rows="4"
-                    placeholder="Describe and put the details of your request."
+                    placeholder="Describe and put the details of your report."
                     required
                     <?= !$isTenantVerified ? 'disabled' : '' ?>
                     class="w-full rounded-xl border border-[#8C6D43]/60
@@ -2611,7 +2876,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   <div id="requestFilePreview" class="flex flex-wrap gap-3 mt-3" style="display: none;"></div>
                 </div>
 
-                <!-- Submit Request Button -->
+                <!-- Submit Report Button -->
                 <div class="flex justify-center mt-3">
                   <button
                     type="submit"
@@ -2621,7 +2886,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                            text-white bg-[#5E3F12] hover:bg-[#4A320E]
                            border border-[#422B0B] shadow-lg
                            transition-all cursor-pointer <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed pointer-events-none' : '' ?>">
-                    Submit Request
+                    Submit Report
                   </button>
                 </div>
               </form>
@@ -2640,9 +2905,13 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   Owner Approval Status Tracker and History
                 </h2>
                 <div class="rc-tracker-filter-group">
+                  <div class="rc-tracker-search-wrap">
+                    <input type="text" id="requestTrackerSearchInput" class="rc-tracker-search-input" placeholder="Search #GR-ID, category, details, status..." aria-label="Search tenant reports">
+                    <i data-lucide="search" class="rc-tracker-search-icon" aria-hidden="true"></i>
+                  </div>
                   <label class="rc-tracker-filter-label" for="requestTrackerStatusFilter">Status:</label>
                   <div class="rc-tracker-filter-select-wrap">
-                    <select id="requestTrackerStatusFilter" class="rc-tracker-filter-select" aria-label="Filter tenant requests by status">
+                    <select id="requestTrackerStatusFilter" class="rc-tracker-filter-select" aria-label="Filter tenant reports by status">
                       <option value="all">All Statuses</option>
                       <option value="pending">Pending</option>
                       <option value="approved">Approved</option>
@@ -2685,10 +2954,10 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   </p>
                 </div>
 
-                <!-- Request Details and Description: Label above White read-only box -->
+                <!-- Report Details and Description: Label above White read-only box -->
                 <div class="mt-2">
                   <label class="block text-xs font-black text-[#3E2723] mb-1.5">
-                    Request Details and Description:
+                    Report Details and Description:
                   </label>
                   <div class="w-full rounded-xl border border-[#8C6D43]/40 bg-white p-4 text-sm font-medium text-[#3E2723] min-h-[80px] shadow-inner leading-relaxed">
                     Requesting approval to keep a trained Golden Retriever in Unit 1. All necessary vaccination documents and care arrangements are complete and ready for review.
@@ -2728,11 +2997,16 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   in_array($stLower, ['rejected', 'cancelled'], true) => 'rejected',
                   default => 'pending',
                 };
+                $repCode = '#GR-' . str_pad((string)($rep['id'] ?? 0), 4, '0', STR_PAD_LEFT);
+                $repSearchHaystack = strtolower(trim($repCode . ' GR-' . ($rep['id'] ?? 0) . ' ' . ($rep['category'] ?? '') . ' ' . ($rep['subject'] ?? '') . ' ' . ($rep['details'] ?? ($rep['description'] ?? '')) . ' ' . $repStatus . ' ' . $statusLabel . ' ' . $repDate));
               ?>
               <div class="request-track-card flex flex-col gap-3 rounded-2xl border border-[#8C6D43]/30 bg-[#FAF7F2] p-5 sm:p-6 shadow-sm cursor-pointer hover:bg-[#FFFDF9] transition-all"
+                   id="tenant-report-card-<?= (int)($rep['id'] ?? 0) ?>"
+                   data-report-id="<?= (int)($rep['id'] ?? 0) ?>"
                    data-status="<?= htmlspecialchars($repFilterStatus) ?>"
+                   data-search="<?= htmlspecialchars($repSearchHaystack) ?>"
                    onclick="openTenantReportModal(<?= htmlspecialchars(json_encode($rep), ENT_QUOTES, 'UTF-8') ?>)"
-                   title="Click to view full request details">
+                   title="Click to view full report details">
                 <!-- Top row: Request Title on left, White category badge on right -->
                 <div class="flex items-start justify-between gap-3 flex-wrap">
                   <h3 class="text-base sm:text-lg font-black text-[#3E2723] leading-snug m-0">
@@ -2765,10 +3039,10 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                 </div>
                 <?php endif; ?>
 
-                <!-- Request Details and Description: Label above White read-only box -->
+                <!-- Report Details and Description: Label above White read-only box -->
                 <div class="mt-2">
                   <label class="block text-xs font-black text-[#3E2723] mb-1.5">
-                    Request Details and Description:
+                    Report Details and Description:
                   </label>
                   <div class="w-full rounded-xl border border-[#8C6D43]/40 bg-white p-4 text-sm font-medium text-[#3E2723] min-h-[80px] shadow-inner leading-relaxed whitespace-pre-wrap">
                     <?= !empty($repDetails) ? $repDetails : '<span class="text-[#9E835F] italic">No description provided.</span>' ?>
@@ -2779,6 +3053,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
               <?php endif; ?>
 
             </div>
+            <div id="requestTrackerPagination" class="rc-pagination-bar" style="display: none;"></div>
             <div id="requestTrackerFilterEmpty" class="rc-tracker-filter-empty" style="display: none;"></div>
           </div>
         </div>
@@ -2997,13 +3272,47 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           renderRequestFilePreview();
         }
 
+        function handleRequestCategoryChange(selectedVal) {
+          const customRow = document.getElementById('customRequestTypeRow');
+          const customInput = document.getElementById('customRequestType');
+          if (!customRow || !customInput) return;
+
+          const isOthers = String(selectedVal || '').trim() === 'Others';
+          if (isOthers) {
+            customRow.classList.remove('hidden');
+            customRow.style.display = '';
+            customInput.required = true;
+          } else {
+            customRow.classList.add('hidden');
+            customRow.style.display = 'none';
+            customInput.required = false;
+            customInput.value = '';
+          }
+        }
+        window.handleRequestCategoryChange = handleRequestCategoryChange;
+
         // Form Submission with Feedback & Redirection to Tracker
         document.addEventListener('DOMContentLoaded', () => {
           const form = document.getElementById('approvalForm');
+          const catSelect = document.getElementById('requestCategory');
+          if (catSelect) {
+            handleRequestCategoryChange(catSelect.value);
+          }
           if (!form) return;
 
           form.addEventListener('submit', async (e) => {
             e.preventDefault();
+            const catVal = document.getElementById('requestCategory') ? document.getElementById('requestCategory').value.trim() : '';
+            const customEl = document.getElementById('customRequestType');
+            const customVal = customEl ? customEl.value.trim() : '';
+            if (catVal === 'Others' && !customVal) {
+              if (typeof showToast === 'function') {
+                showToast('Please specify the type of report.', 'error');
+              }
+              if (customEl) customEl.focus();
+              return;
+            }
+
             const btn = document.getElementById('btnSubmitApproval');
             if (btn) {
               btn.disabled = true;
@@ -3015,15 +3324,16 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
               syncRequestAttachmentsInput(fileInput);
 
               const formData = new FormData(form);
-              const catVal = document.getElementById('requestCategory') ? document.getElementById('requestCategory').value : '';
+              const effectiveCategory = (catVal === 'Others') ? `Others: ${customVal}` : catVal;
               const specVal = document.getElementById('requestSpecification') ? document.getElementById('requestSpecification').value : '';
               const descVal = document.getElementById('requestDescription') ? document.getElementById('requestDescription').value : '';
 
               formData.set('action', 'submit_report');
-              formData.set('request_category', catVal);
+              formData.set('request_category', effectiveCategory);
+              formData.set('custom_request_type', customVal);
               formData.set('request_specification', specVal);
               formData.set('request_description', descVal);
-              formData.set('category', catVal);
+              formData.set('category', effectiveCategory);
               formData.set('subject', specVal);
               formData.set('specification', specVal);
               formData.set('details', descVal);
@@ -3050,11 +3360,12 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
 
               if (data.status === 'success' || data.success) {
                 if (typeof showToast === 'function') {
-                  showToast('Request submitted successfully! Awaiting owner approval.', 'success');
+                  showToast('Report submitted successfully! Awaiting owner review.', 'success');
                 } else {
-                  alert('Request submitted successfully!');
+                  alert('Report submitted successfully!');
                 }
                 form.reset();
+                handleRequestCategoryChange('');
                 clearRequestAttachments();
                 switchApprovalTab('tracker');
                 setTimeout(() => {
@@ -3062,9 +3373,9 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                 }, 800);
               } else {
                 if (typeof showToast === 'function') {
-                  showToast(data.message || 'Failed to submit request.', 'error');
+                  showToast(data.message || 'Failed to submit report.', 'error');
                 } else {
-                  alert(data.message || 'Failed to submit request.');
+                  alert(data.message || 'Failed to submit report.');
                 }
               }
             } catch (err) {
@@ -3074,7 +3385,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             } finally {
               if (btn) {
                 btn.disabled = false;
-                btn.textContent = 'Submit Request';
+                btn.textContent = 'Submit Report';
               }
             }
           });
@@ -3092,7 +3403,6 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         <div class="dashboard-header-bar">
           <div class="dashboard-title-group">
             <h1>Profile &amp; Account Settings</h1>
-            <p>Manage your personal information, government ID verification, and account password</p>
           </div>
         </div>
 
@@ -4638,6 +4948,8 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
       const secMap = {
         'Maintenance': 'tenantMaintenance',
         'Log Maintenance': 'tenantMaintenance',
+        'Requests': 'tenantReport',
+        'Request': 'tenantReport',
         'Reports': 'tenantReport',
         'Report': 'tenantReport',
         'Payments': 'tenantPayments',
@@ -5406,6 +5718,54 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
       }[ch]));
     }
 
+    function getTenantResponsivePageSize() {
+      return window.innerWidth <= 768 ? 5 : 8;
+    }
+
+    function getActiveTenantUniversalQuery() {
+      const el = document.getElementById('tenantGlobalSearchInput');
+      return el ? el.value.trim().toLowerCase() : '';
+    }
+
+    function matchesTenantSearchTokens(haystack, rawQuery) {
+      const q = String(rawQuery || '').trim().toLowerCase();
+      if (!q) return true;
+      const tokens = q.split(/\s+/).filter(Boolean);
+      const h = String(haystack || '').toLowerCase();
+      return tokens.every(t => h.includes(t));
+    }
+
+    function highlightTenantSearchTarget(el) {
+      if (!el) return;
+      try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+      el.classList.remove('rc-search-highlight');
+      void el.offsetWidth;
+      el.classList.add('rc-search-highlight');
+      setTimeout(() => el.classList.remove('rc-search-highlight'), 2600);
+    }
+
+    function applyGlobalTenantSearchToActiveTab(rawQuery) {
+      const q = String(rawQuery || '').trim().toLowerCase();
+      if (typeof window.applyTrackerStatusFilter === 'function') {
+        window.applyTrackerStatusFilter('payment', true);
+        window.applyTrackerStatusFilter('maintenance', true);
+        window.applyTrackerStatusFilter('request', true);
+      }
+      // Also filter dashboard overview recent cards if on Overview
+      const ovCards = document.querySelectorAll('#tenantOverview .kpi-card, #tenantOverview .clay-card');
+      ovCards.forEach(c => c.classList.remove('rc-search-highlight'));
+      if (q) {
+        const activeSec = document.querySelector('.app-view-section.active-section');
+        if (activeSec && activeSec.id === 'tenantOverview') {
+          ovCards.forEach(c => {
+            if (matchesTenantSearchTokens(c.textContent || '', q)) {
+              c.classList.add('rc-search-highlight');
+            }
+          });
+        }
+      }
+    }
+
     function clearGlobalTenantSearch() {
       const input = document.getElementById('tenantGlobalSearchInput');
       const clearBtn = document.getElementById('tenantGlobalSearchClear');
@@ -5416,6 +5776,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         dropdown.innerHTML = '';
         dropdown.classList.remove('open');
       }
+      applyGlobalTenantSearchToActiveTab('');
     }
 
     let activeTenantSearchResults = [];
@@ -5430,7 +5791,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         { title: 'Dashboard Overview', sub: 'Current rent status, active maintenance & receipts', tag: 'Section', section: 'tenantOverview', navId: 'navTenantOverview', keys: 'home dashboard overview rent residency summary' },
         { title: 'Log Maintenance', sub: 'Report repair requests & track work orders', tag: 'Section', section: 'tenantMaintenance', navId: 'navTenantMaintenance', keys: 'maintenance tickets repairs issues plumber electrician' },
         { title: 'Upload Payment', sub: 'Submit bank or GCash rent receipts', tag: 'Section', section: 'tenantPayments', navId: 'navTenantPayments', keys: 'payment upload receipts gcash bank transfer ledger due' },
-        { title: 'Submit General Report', sub: 'Occupants, pets, unit modifications & inquiries', tag: 'Section', section: 'tenantReport', navId: 'navTenantReport', keys: 'report inquiry occupants pets customization concern' },
+        { title: 'Tenant Reports', sub: 'Occupants, pets, unit modifications & inquiries', tag: 'Section', section: 'tenantReport', navId: 'navTenantReport', keys: 'report inquiry occupants pets customization concern requests' },
         { title: 'Account Information', sub: 'Profile records & identity verification', tag: 'Settings', profileTab: 'accountInfo', keys: 'profile account info verification id liveness' },
         { title: 'Change Password', sub: 'Update your resident login credentials', tag: 'Settings', profileTab: 'changePassword', keys: 'password security login credentials' },
       ];
@@ -5438,6 +5799,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
       function renderResults(rawQuery) {
         const q = (rawQuery || '').trim().toLowerCase();
         if (clearBtn) clearBtn.classList.toggle('visible', q.length > 0);
+        applyGlobalTenantSearchToActiveTab(rawQuery);
         if (!q) {
           activeTenantSearchResults = [];
           dropdown.innerHTML = '';
@@ -5445,45 +5807,30 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           return;
         }
 
-        const tokens = q.split(/\s+/).filter(Boolean);
-        function matchesTokens(haystack) {
-          const h = String(haystack || '').toLowerCase();
-          return tokens.every(t => h.includes(t));
-        }
-
-        const results = [];
-
-        staticSections.forEach((sec) => {
-          const hay = `${sec.title} ${sec.sub} ${sec.keys}`.toLowerCase();
-          if (matchesTokens(hay)) {
-            results.push({
-              title: sec.title,
-              sub: sec.sub,
-              tag: sec.tag,
-              onSelect: () => {
-                if (sec.profileTab) {
-                  openProfileView(sec.profileTab);
-                } else {
-                  switchTenantSection(sec.section, document.getElementById(sec.navId));
-                }
-              },
-            });
-          }
-        });
+        const grouped = [
+          { group: 'Maintenance Tickets', items: [] },
+          { group: 'Tenant Reports', items: [] },
+          { group: 'Payments', items: [] },
+          { group: 'Sections', items: [] }
+        ];
 
         __tenantSearchTickets.forEach((tk) => {
           const ticketCode = '#MT-' + String(tk.id).padStart(4, '0');
-          const hay = `${ticketCode} MT-${tk.id} ${tk.id} ${tk.title} ${tk.category} ${tk.description} ${tk.status}`.toLowerCase();
-          if (matchesTokens(hay)) {
-            results.push({
+          const hay = `${ticketCode} MT-${tk.id} ${tk.id} ${tk.title} ${tk.category} ${tk.description} ${tk.status}`;
+          if (matchesTenantSearchTokens(hay, q)) {
+            grouped[0].items.push({
               title: `${ticketCode} · ${tk.title}`,
               sub: `${tk.category || 'Maintenance'} • ${tk.status} • ${tk.created_at ? tk.created_at.split(' ')[0] : ''}`,
               tag: 'Ticket',
               onSelect: () => {
+                switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'));
+                if (typeof toggleMaintenanceTabs === 'function') toggleMaintenanceTabs('track');
+                setTimeout(() => {
+                  const cardEl = document.getElementById(`tenant-ticket-card-${tk.id}`);
+                  if (cardEl) highlightTenantSearchTarget(cardEl);
+                }, 90);
                 if (typeof openTenantTicketModal === 'function') {
                   openTenantTicketModal(tk.raw);
-                } else {
-                  switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'));
                 }
               },
             });
@@ -5492,17 +5839,21 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
 
         (__tenantSearchReports || []).forEach((rep) => {
           const reportCode = '#GR-' + String(rep.id).padStart(4, '0');
-          const hay = `${reportCode} GR-${rep.id} ${rep.id} ${rep.subject} ${rep.category} ${rep.details} ${rep.status}`.toLowerCase();
-          if (matchesTokens(hay)) {
-            results.push({
+          const hay = `${reportCode} GR-${rep.id} ${rep.id} ${rep.subject} ${rep.category} ${rep.details} ${rep.status}`;
+          if (matchesTenantSearchTokens(hay, q)) {
+            grouped[1].items.push({
               title: `${reportCode} · ${rep.subject}`,
               sub: `${rep.category || 'General Report'} • ${rep.status} • ${rep.created_at ? rep.created_at.split(' ')[0] : ''}`,
-              tag: 'Report',
+              tag: 'Request',
               onSelect: () => {
+                switchTenantSection('tenantReport', document.getElementById('navTenantReport'));
+                if (typeof switchTab === 'function') switchTab('tracker');
+                setTimeout(() => {
+                  const repCard = document.getElementById(`tenant-report-card-${rep.id}`);
+                  if (repCard) highlightTenantSearchTarget(repCard);
+                }, 90);
                 if (typeof openTenantReportModal === 'function') {
                   openTenantReportModal(rep.raw);
-                } else {
-                  switchTenantSection('tenantReport', document.getElementById('navTenantReport'));
                 }
               },
             });
@@ -5510,20 +5861,25 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         });
 
         __tenantSearchPayments.forEach((pay) => {
+          const payCode = '#PAY-' + String(pay.id || 0).padStart(4, '0');
           const cycleLabel = pay.billing_cycle ? pay.billing_cycle : 'Pending Setup';
           const pType = pay.payment_type || 'Rent';
           const statusLabel = String(pay.status || '').toUpperCase();
           const ref = pay.reference_number || '';
           const amt = Number(pay.amount_paid || pay.amount_due || 0).toFixed(2);
-          const hay = `${pType} ${cycleLabel} ${ref} ${statusLabel} ${amt} payment receipt`.toLowerCase();
-          if (matchesTokens(hay)) {
-            results.push({
+          const hay = `${payCode} ${pType} ${cycleLabel} ${ref} ${statusLabel} ${amt} payment receipt`;
+          if (matchesTenantSearchTokens(hay, q)) {
+            grouped[2].items.push({
               title: `${pType} · ${cycleLabel}`,
               sub: pay.status === 'pending_setup' ? 'Rent setup pending' : `₱${amt} • ${statusLabel}${ref ? ' • Ref: ' + ref : ''}`,
               tag: 'Payment',
               onSelect: () => {
                 switchTenantSection('tenantPayments', document.getElementById('navTenantPayments'));
                 if (typeof switchPaymentTab === 'function') switchPaymentTab('tracker');
+                setTimeout(() => {
+                  const pRow = document.getElementById(`tenant-payment-row-${pay.id}`);
+                  if (pRow) highlightTenantSearchTarget(pRow);
+                }, 90);
                 if (typeof openTenantPaymentDetailsModal === 'function' && pay.raw) {
                   const raw = pay.raw;
                   const cycleText = raw.billing_cycle ? new Date(raw.billing_cycle.includes('T') ? raw.billing_cycle : raw.billing_cycle + 'T00:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' }) : 'Current';
@@ -5552,18 +5908,35 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           }
         });
 
-        activeTenantSearchResults = results;
+        staticSections.forEach((sec) => {
+          const hay = `${sec.title} ${sec.sub} ${sec.keys}`;
+          if (matchesTenantSearchTokens(hay, q)) {
+            grouped[3].items.push({
+              title: sec.title,
+              sub: sec.sub,
+              tag: sec.tag,
+              onSelect: () => {
+                if (sec.profileTab) {
+                  openProfileView(sec.profileTab);
+                } else {
+                  switchTenantSection(sec.section, document.getElementById(sec.navId));
+                }
+              },
+            });
+          }
+        });
+
+        const flatResults = [];
         dropdown.innerHTML = '';
-        if (results.length === 0) {
-          const emptyEl = document.createElement('div');
-          emptyEl.style.padding = '14px 16px';
-          emptyEl.style.fontSize = '12.5px';
-          emptyEl.style.color = '#5C4324';
-          emptyEl.style.textAlign = 'center';
-          emptyEl.innerHTML = `No matching tickets, reports, or payments found for "<strong>${escapeTenantSearchHtml(rawQuery)}</strong>".`;
-          dropdown.appendChild(emptyEl);
-        } else {
-          results.slice(0, 10).forEach((item) => {
+        grouped.forEach(g => {
+          if (!g.items.length || flatResults.length >= 12) return;
+          const groupHdr = document.createElement('div');
+          groupHdr.className = 'global-search-group-label';
+          groupHdr.textContent = g.group;
+          dropdown.appendChild(groupHdr);
+
+          g.items.slice(0, Math.min(4, 12 - flatResults.length)).forEach((item) => {
+            flatResults.push(item);
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'global-search-item';
@@ -5575,11 +5948,23 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
               <span class="global-search-tag">${escapeTenantSearchHtml(item.tag)}</span>
             `;
             btn.addEventListener('click', () => {
-              item.onSelect();
+              const fn = item.onSelect;
               clearGlobalTenantSearch();
+              fn();
             });
             dropdown.appendChild(btn);
           });
+        });
+
+        activeTenantSearchResults = flatResults;
+        if (flatResults.length === 0) {
+          const emptyEl = document.createElement('div');
+          emptyEl.style.padding = '14px 16px';
+          emptyEl.style.fontSize = '12.5px';
+          emptyEl.style.color = '#5C4324';
+          emptyEl.style.textAlign = 'center';
+          emptyEl.innerHTML = `No matching tickets, reports, or payments found for "<strong>${escapeTenantSearchHtml(rawQuery)}</strong>".`;
+          dropdown.appendChild(emptyEl);
         }
         dropdown.classList.add('open');
       }
@@ -5594,8 +5979,9 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           input.blur();
         } else if (e.key === 'Enter' && activeTenantSearchResults.length > 0) {
           e.preventDefault();
-          activeTenantSearchResults[0].onSelect();
+          const fn = activeTenantSearchResults[0].onSelect;
           clearGlobalTenantSearch();
+          fn();
           input.blur();
         }
       });
@@ -7611,24 +7997,18 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
       if (!opt) return;
 
       const targetIdInput = document.getElementById('payTargetPayment');
-      if (targetIdInput && opt.dataset.id) {
+      if (targetIdInput && opt.dataset.id !== undefined) {
         targetIdInput.value = opt.dataset.id;
       }
 
       const amountInput = document.getElementById('payAmount');
-      if (amountInput && opt.dataset.amount) {
+      if (amountInput && opt.dataset.amount !== undefined) {
         amountInput.value = opt.dataset.amount;
       }
 
-      const payForSelect = document.getElementById('payFor');
-      if (payForSelect && opt.dataset.type) {
-        const pType = opt.dataset.type.toLowerCase();
-        for (let i = 0; i < payForSelect.options.length; i++) {
-          if (payForSelect.options[i].value.toLowerCase().includes(pType)) {
-            payForSelect.selectedIndex = i;
-            break;
-          }
-        }
+      const payTypeInput = document.getElementById('payPaymentType');
+      if (payTypeInput && opt.dataset.type) {
+        payTypeInput.value = opt.dataset.type;
       }
     }
 
@@ -9412,9 +9792,17 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
     })();
 
     (function initTrackerStatusFilters() {
+      const trackerState = {
+        payment: 1,
+        maintenance: 1,
+        request: 1
+      };
+
       const trackerConfigs = {
         payment: {
           selectId: 'paymentTrackerStatusFilter',
+          searchId: 'paymentTrackerSearchInput',
+          paginationId: 'paymentTrackerPagination',
           containerId: 'paymentTrackerTableCard',
           itemSelector: '#paymentTrackerTableBody .rc-unified-row',
           defaultEmptyId: 'paymentTrackerDefaultEmpty',
@@ -9423,6 +9811,8 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         },
         maintenance: {
           selectId: 'maintenanceTrackerStatusFilter',
+          searchId: 'maintenanceTrackerSearchInput',
+          paginationId: 'maintenanceTrackerPagination',
           containerId: 'ticketHistoryContainer',
           itemSelector: '#ticketHistoryContainer .maintenance-track-card',
           emptyId: 'maintenanceTrackerFilterEmpty',
@@ -9430,6 +9820,8 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         },
         request: {
           selectId: 'requestTrackerStatusFilter',
+          searchId: 'requestTrackerSearchInput',
+          paginationId: 'requestTrackerPagination',
           containerId: 'trackerList',
           itemSelector: '#trackerList .request-track-card',
           emptyId: 'requestTrackerFilterEmpty',
@@ -9437,10 +9829,92 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         }
       };
 
-      const applyTrackerStatusFilter = (key) => {
+      const renderTenantPagination = (containerEl, totalItems, currentPage, pageSize, onPageChange) => {
+        if (!containerEl) {
+          const tp = Math.max(1, Math.ceil(totalItems / pageSize));
+          const sp = Math.max(1, Math.min(currentPage, tp));
+          const s = (sp - 1) * pageSize;
+          return { page: sp, startIdx: s, endIdx: Math.min(totalItems, s + pageSize) };
+        }
+        if (totalItems <= 0) {
+          containerEl.style.display = 'none';
+          containerEl.innerHTML = '';
+          return { page: 1, startIdx: 0, endIdx: 0 };
+        }
+        const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+        const safePage = Math.max(1, Math.min(currentPage, totalPages));
+        const startIdx = (safePage - 1) * pageSize;
+        const endIdx = Math.min(totalItems, startIdx + pageSize);
+
+        if (totalPages <= 1) {
+          containerEl.style.display = 'none';
+          containerEl.innerHTML = '';
+          return { page: safePage, startIdx, endIdx };
+        }
+
+        containerEl.style.display = 'flex';
+        containerEl.innerHTML = '';
+
+        const summary = document.createElement('div');
+        summary.className = 'rc-pagination-summary';
+        summary.textContent = `Showing ${startIdx + 1}–${endIdx} of ${totalItems}`;
+        containerEl.appendChild(summary);
+
+        const controls = document.createElement('div');
+        controls.className = 'rc-pagination-controls';
+
+        const mkBtn = (label, targetPage, disabled, isActive) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'rc-page-btn' + (isActive ? ' active' : '');
+          btn.textContent = label;
+          btn.disabled = !!disabled;
+          if (!disabled && !isActive) {
+            btn.addEventListener('click', () => onPageChange(targetPage));
+          }
+          return btn;
+        };
+
+        controls.appendChild(mkBtn('Prev', safePage - 1, safePage <= 1, false));
+
+        const pages = [];
+        if (totalPages <= 7) {
+          for (let p = 1; p <= totalPages; p++) pages.push(p);
+        } else {
+          pages.push(1);
+          if (safePage > 3) pages.push('...');
+          const startWin = Math.max(2, safePage - 1);
+          const endWin = Math.min(totalPages - 1, safePage + 1);
+          for (let p = startWin; p <= endWin; p++) pages.push(p);
+          if (safePage < totalPages - 2) pages.push('...');
+          pages.push(totalPages);
+        }
+
+        pages.forEach(item => {
+          if (item === '...') {
+            const dots = document.createElement('span');
+            dots.className = 'rc-page-ellipsis';
+            dots.textContent = '...';
+            controls.appendChild(dots);
+          } else {
+            controls.appendChild(mkBtn(String(item), item, false, item === safePage));
+          }
+        });
+
+        controls.appendChild(mkBtn('Next', safePage + 1, safePage >= totalPages, false));
+        containerEl.appendChild(controls);
+
+        return { page: safePage, startIdx, endIdx };
+      };
+
+      const applyTrackerStatusFilter = (key, resetPage = false) => {
         const cfg = trackerConfigs[key];
         if (!cfg) return;
+        if (resetPage) trackerState[key] = 1;
+
         const selectEl = document.getElementById(cfg.selectId);
+        const searchEl = document.getElementById(cfg.searchId);
+        const pagEl = document.getElementById(cfg.paginationId);
         const containerEl = document.getElementById(cfg.containerId);
         const emptyEl = document.getElementById(cfg.emptyId);
         const defaultEmptyEl = cfg.defaultEmptyId ? document.getElementById(cfg.defaultEmptyId) : null;
@@ -9449,47 +9923,107 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         const targetStatus = String(selectEl.value || 'all').toLowerCase().trim();
         const selectedOption = selectEl.options[selectEl.selectedIndex];
         const selectedLabel = selectedOption ? selectedOption.text : targetStatus;
-        const items = document.querySelectorAll(cfg.itemSelector);
-        let visibleCount = 0;
+        const localQuery = searchEl ? String(searchEl.value || '').trim().toLowerCase() : '';
+        const globalQ = typeof getActiveTenantUniversalQuery === 'function' ? getActiveTenantUniversalQuery() : '';
+        const effectiveQuery = localQuery || globalQ;
+
+        const items = Array.from(document.querySelectorAll(cfg.itemSelector));
+        const matchedItems = [];
 
         items.forEach((item) => {
           const itemStatus = String(item.dataset.status || '').toLowerCase().trim();
-          const matches = (targetStatus === 'all' || itemStatus === targetStatus);
-          item.style.display = matches ? '' : 'none';
-          if (matches) visibleCount++;
+          const statusMatches = (targetStatus === 'all' || itemStatus === targetStatus);
+          const hay = (item.dataset.search || item.textContent || '').toLowerCase();
+          const searchMatches = !effectiveQuery || (typeof matchesTenantSearchTokens === 'function'
+            ? matchesTenantSearchTokens(hay, effectiveQuery)
+            : hay.includes(effectiveQuery));
+
+          if (statusMatches && searchMatches) {
+            matchedItems.push(item);
+          } else {
+            item.style.display = 'none';
+          }
         });
 
-        if (targetStatus === 'all') {
+        const pageSize = typeof getTenantResponsivePageSize === 'function'
+          ? getTenantResponsivePageSize()
+          : (window.innerWidth <= 768 ? 5 : 8);
+
+        if (items.length === 0) {
           if (containerEl) containerEl.style.display = '';
           if (defaultEmptyEl) defaultEmptyEl.style.display = '';
           if (emptyEl) emptyEl.style.display = 'none';
+          renderTenantPagination(pagEl, 0, 1, pageSize, () => {});
           return;
         }
 
-        if (visibleCount === 0) {
+        if (matchedItems.length === 0) {
           if (containerEl) containerEl.style.display = 'none';
           if (defaultEmptyEl) defaultEmptyEl.style.display = 'none';
+          renderTenantPagination(pagEl, 0, 1, pageSize, () => {});
           if (emptyEl) {
-            emptyEl.textContent = `No ${cfg.noun} found with status "${selectedLabel}".`;
+            emptyEl.textContent = effectiveQuery
+              ? `No matching records found.`
+              : `No ${cfg.noun} found with status "${selectedLabel}".`;
             emptyEl.style.display = 'block';
           }
-        } else {
-          if (containerEl) containerEl.style.display = '';
-          if (defaultEmptyEl) defaultEmptyEl.style.display = 'none';
-          if (emptyEl) emptyEl.style.display = 'none';
+          return;
         }
+
+        const pagInfo = renderTenantPagination(
+          pagEl,
+          matchedItems.length,
+          trackerState[key],
+          pageSize,
+          (nextPage) => {
+            trackerState[key] = nextPage;
+            applyTrackerStatusFilter(key, false);
+          }
+        );
+        trackerState[key] = pagInfo.page;
+
+        matchedItems.forEach((item, idx) => {
+          const inPage = idx >= pagInfo.startIdx && idx < pagInfo.endIdx;
+          item.style.display = inPage ? '' : 'none';
+        });
+
+        if (containerEl) containerEl.style.display = '';
+        if (defaultEmptyEl) defaultEmptyEl.style.display = 'none';
+        if (emptyEl) emptyEl.style.display = 'none';
       };
 
       window.applyTrackerStatusFilter = applyTrackerStatusFilter;
 
+      let _lastTenantPageSize = typeof getTenantResponsivePageSize === 'function'
+        ? getTenantResponsivePageSize()
+        : (window.innerWidth <= 768 ? 5 : 8);
+
       const bindFilters = () => {
         Object.keys(trackerConfigs).forEach((key) => {
-          const selectEl = document.getElementById(trackerConfigs[key].selectId);
-          if (!selectEl || selectEl.dataset.filterBound === '1') return;
-          selectEl.dataset.filterBound = '1';
-          selectEl.addEventListener('change', () => applyTrackerStatusFilter(key));
+          const cfg = trackerConfigs[key];
+          const selectEl = document.getElementById(cfg.selectId);
+          if (selectEl && selectEl.dataset.filterBound !== '1') {
+            selectEl.dataset.filterBound = '1';
+            selectEl.addEventListener('change', () => applyTrackerStatusFilter(key, true));
+          }
+          const searchEl = document.getElementById(cfg.searchId);
+          if (searchEl && searchEl.dataset.searchBound !== '1') {
+            searchEl.dataset.searchBound = '1';
+            searchEl.addEventListener('input', () => applyTrackerStatusFilter(key, true));
+          }
+          applyTrackerStatusFilter(key, true);
         });
       };
+
+      const onTenantResize = () => {
+        const nextSize = window.innerWidth <= 768 ? 5 : 8;
+        if (nextSize !== _lastTenantPageSize) {
+          _lastTenantPageSize = nextSize;
+          Object.keys(trackerConfigs).forEach((key) => applyTrackerStatusFilter(key, false));
+        }
+      };
+      window.addEventListener('resize', onTenantResize);
+      window.addEventListener('orientationchange', onTenantResize);
 
       if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', bindFilters);

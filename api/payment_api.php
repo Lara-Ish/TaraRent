@@ -117,7 +117,13 @@ try {
             if (!empty($payment['tenant_id'])) {
                 $payType = $payment['payment_type'] ?? 'Rent';
                 $monthStr = !empty($payment['billing_cycle']) ? date('F Y', strtotime($payment['billing_cycle'])) : 'account creation';
-                $obligationLabel = ($payType === 'Advance Deposit') ? 'Advance Deposit' : "Rent ({$monthStr})";
+                if ($payType === 'Advance Deposit') {
+                    $obligationLabel = 'Advance Deposit';
+                } elseif (strcasecmp($payType, 'Advance Payment') === 0) {
+                    $obligationLabel = "Advance Payment ({$monthStr})";
+                } else {
+                    $obligationLabel = "Rent ({$monthStr})";
+                }
                 $notifTitle = $isApproved ? "{$obligationLabel} Verified" : "{$obligationLabel} Rejected";
                 $notifMsg = $isApproved
                     ? "Your payment proof for {$obligationLabel} has been successfully verified and approved."
@@ -276,8 +282,18 @@ try {
 
             $targetPaymentId = (int)($_POST['payment_id'] ?? 0);
             $paymentTypeInput = trim((string)($_POST['payment_type'] ?? ''));
-            $amountPaid = (float)($_POST['amount_paid'] ?? 3000.00);
-            $billingCycle = trim((string)($_POST['billing_cycle'] ?? date('Y-m-01')));
+            $amountPaid = (float)($_POST['amount_paid'] ?? ($_POST['amount'] ?? 3000.00));
+            $rawCycleInput = trim((string)($_POST['billing_cycle'] ?? ($_POST['billing_month'] ?? date('Y-m-01'))));
+            $isAdvancePayment = false;
+            if (stripos($rawCycleInput, 'advance|') === 0) {
+                $isAdvancePayment = true;
+                $rawCycleInput = trim(substr($rawCycleInput, strlen('advance|')));
+            }
+            if (strcasecmp($paymentTypeInput, 'Advance Payment') === 0) {
+                $isAdvancePayment = true;
+            }
+            $parsedCycleTs = strtotime($rawCycleInput);
+            $billingCycle = $parsedCycleTs ? date('Y-m-01', $parsedCycleTs) : date('Y-m-01');
             $paymentMethod = trim((string)($_POST['payment_method'] ?? 'GCash / Bank Transfer'));
             $refNum = trim((string)($_POST['reference_number'] ?? ''));
             if ($refNum !== '' && !preg_match('/^\d+$/', $refNum)) {
@@ -335,25 +351,27 @@ try {
             $pdo->beginTransaction();
             try {
                 $existing = null;
-                if ($targetPaymentId > 0) {
-                    $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE id = :id AND tenant_id = :tid LIMIT 1 FOR UPDATE");
-                    $checkStmt->execute([':id' => $targetPaymentId, ':tid' => $tenantId]);
-                    $existing = $checkStmt->fetch();
-                } elseif (!empty($paymentTypeInput)) {
-                    $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE tenant_id = :tid AND payment_type = :ptype AND status IN ('unpaid', 'rejected', 'overdue', 'pending') ORDER BY id DESC LIMIT 1 FOR UPDATE");
-                    $checkStmt->execute([':tid' => $tenantId, ':ptype' => $paymentTypeInput]);
-                    $existing = $checkStmt->fetch();
-                } else {
-                    $checkStmt = $pdo->prepare("
-                        SELECT * 
-                        FROM payments 
-                        WHERE tenant_id = :tid 
-                          AND (billing_cycle = :cycle OR status IN ('unpaid', 'rejected', 'overdue')) 
-                        ORDER BY id DESC LIMIT 1
-                        FOR UPDATE
-                    ");
-                    $checkStmt->execute([':cycle' => $billingCycle, ':tid' => $tenantId]);
-                    $existing = $checkStmt->fetch();
+                if (!$isAdvancePayment) {
+                    if ($targetPaymentId > 0) {
+                        $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE id = :id AND tenant_id = :tid LIMIT 1 FOR UPDATE");
+                        $checkStmt->execute([':id' => $targetPaymentId, ':tid' => $tenantId]);
+                        $existing = $checkStmt->fetch();
+                    } elseif (!empty($paymentTypeInput)) {
+                        $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE tenant_id = :tid AND payment_type = :ptype AND status IN ('unpaid', 'rejected', 'overdue', 'pending') ORDER BY id DESC LIMIT 1 FOR UPDATE");
+                        $checkStmt->execute([':tid' => $tenantId, ':ptype' => $paymentTypeInput]);
+                        $existing = $checkStmt->fetch();
+                    } else {
+                        $checkStmt = $pdo->prepare("
+                            SELECT * 
+                            FROM payments 
+                            WHERE tenant_id = :tid 
+                              AND (billing_cycle = :cycle OR status IN ('unpaid', 'rejected', 'overdue')) 
+                            ORDER BY id DESC LIMIT 1
+                            FOR UPDATE
+                        ");
+                        $checkStmt->execute([':cycle' => $billingCycle, ':tid' => $tenantId]);
+                        $existing = $checkStmt->fetch();
+                    }
                 }
 
                 if ($existing) {
@@ -391,12 +409,15 @@ try {
                     $paymentId = (int)$existing['id'];
                     $paymentType = $existing['payment_type'] ?? 'Rent';
                 } else {
-                    $paymentType = !empty($paymentTypeInput) ? $paymentTypeInput : 'Rent';
+                    $paymentType = $isAdvancePayment
+                        ? 'Advance Payment'
+                        : (!empty($paymentTypeInput) ? $paymentTypeInput : 'Rent');
                     $unitId = $tenantUser && isset($tenantUser['unit_id']) ? (int)$tenantUser['unit_id'] : 1;
                     $unitRentStmt = $pdo->prepare("SELECT monthly_rent FROM units WHERE id = :uid LIMIT 1");
                     $unitRentStmt->execute([':uid' => $unitId]);
                     $unitRow = $unitRentStmt->fetch();
-                    $amountDue = $unitRow ? (float)$unitRow['monthly_rent'] : 3000.00;
+                    // Advance Payment is an unbilled credit pre-payment (amount_due = 0.00 until future rent becomes due)
+                    $amountDue = $isAdvancePayment ? 0.00 : ($unitRow ? (float)$unitRow['monthly_rent'] : 3000.00);
 
                     $billingDay = TenantService::resolveBillingDay($tenantUser['move_in_date'] ?? null);
                     $computedDueDate = TenantService::computeDueDateForCycle($billingCycle, $billingDay);
@@ -460,7 +481,13 @@ try {
 
             // Notify Tenant (preserved)
             $cycleMonth = date('F Y', strtotime($billingCycle));
-            $notifObligation = ($paymentType === 'Advance Deposit') ? 'Advance Deposit' : "Rent ({$cycleMonth})";
+            if ($paymentType === 'Advance Deposit') {
+                $notifObligation = 'Advance Deposit';
+            } elseif (strcasecmp($paymentType, 'Advance Payment') === 0) {
+                $notifObligation = "Advance Payment ({$cycleMonth})";
+            } else {
+                $notifObligation = "Rent ({$cycleMonth})";
+            }
             NotificationService::notifyTenant(
                 $pdo,
                 $tenantId,

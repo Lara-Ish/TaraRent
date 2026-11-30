@@ -71,7 +71,7 @@ if ($isAuthorizedLandlord) {
             'id'          => 'navTenantReports',
             'section'     => 'sectionReports',
             'onclick'     => "switchSection('sectionReports', this)",
-            'label'       => 'Tenant Requests',
+            'label'       => 'Tenant Reports',
             'active'      => false,
             'badge_id'    => 'sidebarReportCountBadge',
             'badge_count' => $pendingReportsCount,

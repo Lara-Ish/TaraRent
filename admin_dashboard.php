@@ -297,19 +297,32 @@ rsort($availablePaymentYears);
 $pendingReviewPayments = array_values(array_filter($payments, fn($p) => $p['status'] === 'pending' && !empty($p['receipt_filename'])));
 $pendingReviewCount = count($pendingReviewPayments);
 
-// Initial Live Financial & Portfolio Metrics (Rental Collections Only — Zero Expense Deductions)
-$finInitStmt = $pdo->query("
+// Initial Live Financial & Portfolio Metrics (1-to-1 parity with api/analytics_api.php)
+$finInitCollected = $pdo->query("
     SELECT
-        COALESCE(SUM(CASE WHEN status != 'pending_setup' THEN amount_due ELSE 0 END), 0) AS total_billed,
-        COALESCE(SUM(CASE WHEN status = 'approved' THEN amount_paid ELSE 0 END), 0) AS total_collected,
-        COALESCE(SUM(CASE WHEN status NOT IN ('approved', 'pending_setup') AND amount_due IS NOT NULL THEN GREATEST(0, amount_due - COALESCE(amount_paid, 0)) ELSE 0 END), 0) AS total_unpaid
+        COALESCE(SUM(CASE WHEN status != 'pending_setup' AND COALESCE(payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(amount_due, 0) ELSE 0 END), 0) AS total_billed,
+        COALESCE(SUM(CASE WHEN status = 'approved' THEN COALESCE(CASE WHEN COALESCE(amount_paid, 0) > 0 THEN amount_paid ELSE COALESCE(amount_due, 0) END, 0) ELSE 0 END), 0) AS total_collected
     FROM payments
-");
-$finInit = $finInitStmt->fetch() ?: [];
-$initTotalBilled = (float)($finInit['total_billed'] ?? 0);
-$initRentCollected = (float)($finInit['total_collected'] ?? 0);
-$initUnpaidRent = (float)($finInit['total_unpaid'] ?? 0);
-$initCollectionRate = $initTotalBilled > 0 ? round(($initRentCollected / $initTotalBilled) * 100, 1) : 0.0;
+")->fetch() ?: [];
+$initUnpaidRent = (float)($pdo->query("
+    SELECT COALESCE(SUM(GREATEST(0, tb.tenant_billed - tb.tenant_verified_paid)), 0) AS total_unpaid
+    FROM (
+        SELECT
+            p.tenant_id,
+            COALESCE(SUM(CASE WHEN p.status != 'pending_setup' AND COALESCE(p.payment_type, 'Rent') != 'Advance Payment' THEN COALESCE(p.amount_due, 0) ELSE 0 END), 0) AS tenant_billed,
+            COALESCE(SUM(CASE WHEN p.status = 'approved' THEN COALESCE(CASE WHEN COALESCE(p.amount_paid, 0) > 0 THEN p.amount_paid ELSE COALESCE(p.amount_due, 0) END, 0) ELSE 0 END), 0) AS tenant_verified_paid
+        FROM payments p
+        JOIN users usr ON p.tenant_id = usr.id
+        WHERE usr.role = 'tenant'
+          AND usr.is_active = TRUE
+          AND (usr.is_archived = FALSE OR usr.is_archived IS NULL)
+          AND usr.deleted_at IS NULL
+        GROUP BY p.tenant_id
+    ) tb
+")->fetchColumn() ?: 0.0);
+$initTotalBilled = (float)($finInitCollected['total_billed'] ?? 0);
+$initRentCollected = (float)($finInitCollected['total_collected'] ?? 0);
+$initCollectionRate = $initTotalBilled > 0 ? round(min(100.0, ($initRentCollected / $initTotalBilled) * 100), 1) : 0.0;
 
 $occupiedUnitsCount = count(array_filter($unitsWithTenants, fn($u) => count($u['tenants']) > 0));
 $availableUnitsCount = max(0, count($units) - $occupiedUnitsCount);
@@ -568,6 +581,211 @@ try {
         overflow-wrap: anywhere;
         line-height: 1.2;
         text-align: left;
+      }
+    }
+
+    /* Universal Search Grouping, History Search Bars & Claymorphic Pagination */
+    .global-search-group-label {
+      padding: 6px 12px 4px;
+      font-size: 10.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #8C6D43;
+      background: rgba(239, 227, 204, 0.45);
+      border-top: 1px solid rgba(140, 109, 67, 0.14);
+    }
+    .global-search-group-label:first-child {
+      border-top: none;
+    }
+    .rc-history-search-wrap {
+      position: relative;
+      flex: 1 1 240px;
+      min-width: 200px;
+      max-width: 360px;
+    }
+    .rc-history-search-input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px 12px 8px 34px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #302313;
+      background: #FFFDF8;
+      border: 1px solid rgba(86, 56, 14, 0.35);
+      border-radius: 10px;
+      outline: none;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .rc-history-search-input:focus {
+      border-color: #8C6D43;
+      box-shadow: 0 0 0 3px rgba(181, 143, 83, 0.22);
+    }
+    .rc-history-search-icon {
+      width: 14px;
+      height: 14px;
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: #8C6D43;
+      pointer-events: none;
+    }
+    #reportsUnifiedToolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    #reportsUnifiedControls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      max-width: 100%;
+    }
+    #reportsUnifiedControls .kanban-filter-wrap {
+      margin-left: 0;
+    }
+    #reportsUnifiedControls .rc-history-search-wrap {
+      flex: 1 1 220px;
+      min-width: 190px;
+      max-width: 300px;
+    }
+    #reportsUnifiedControls .rc-history-search-input,
+    #reportsUnifiedControls .kanban-filter-select,
+    #reportsUnifiedControls #reviewedReportsResetBtn {
+      height: 36px;
+      box-sizing: border-box;
+      display: inline-flex;
+      align-items: center;
+    }
+    #reportsUnifiedControls #reportsCategoryFilter {
+      min-width: 160px;
+      max-width: 210px;
+      padding: 6px 32px 6px 12px;
+      font-size: 12.5px;
+    }
+    #reportsUnifiedControls #reviewedReportsStatusFilter {
+      min-width: 130px;
+      padding: 6px 30px 6px 12px;
+      font-size: 12.5px;
+    }
+    @media (max-width: 768px) {
+      #reportsUnifiedToolbar {
+        align-items: stretch;
+      }
+      #reportsUnifiedControls {
+        width: 100%;
+        margin-left: 0;
+      }
+      #reportsUnifiedControls .rc-history-search-wrap {
+        flex: 1 1 100%;
+        min-width: 0;
+        max-width: 100%;
+      }
+      #reportsUnifiedControls .kanban-filter-wrap {
+        flex: 1 1 140px;
+        min-width: 0;
+        width: auto;
+      }
+      #reportsUnifiedControls #reportsCategoryFilter,
+      #reportsUnifiedControls #reviewedReportsStatusFilter {
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+      }
+      #reportsUnifiedControls #reviewedReportsResetBtn {
+        flex: 0 0 auto;
+      }
+    }
+    .rc-pagination-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 16px;
+      padding: 12px 16px;
+      background: #F7F1E5;
+      border: 1px solid rgba(140, 109, 67, 0.25);
+      border-radius: 14px;
+    }
+    .rc-pagination-summary {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #6E5330;
+    }
+    .rc-pagination-controls {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .rc-page-btn {
+      min-width: 34px;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 10px;
+      border: 1px solid rgba(140, 109, 67, 0.34);
+      background: #FAF7F2;
+      color: #4A3728;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+    }
+    .rc-page-btn:hover:not(:disabled):not(.active) {
+      background: #EFE3CC;
+      border-color: #8C6D43;
+    }
+    .rc-page-btn.active {
+      background: #4A3728;
+      color: #FFFFFF;
+      border-color: #4A3728;
+      box-shadow: 0 3px 8px rgba(74, 55, 40, 0.26);
+    }
+    .rc-page-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .rc-page-ellipsis {
+      font-size: 12px;
+      font-weight: 700;
+      color: #8C6D43;
+      padding: 0 4px;
+    }
+    .rc-inline-search-empty {
+      margin-top: 12px;
+      padding: 28px 18px;
+      background: #FAF7F2;
+      border: 1px dashed rgba(140, 109, 67, 0.4);
+      border-radius: 14px;
+      text-align: center;
+      color: #6E5330;
+      font-size: 13.5px;
+      font-weight: 700;
+    }
+    .rc-search-highlight {
+      outline: 2.5px solid #B58F53 !important;
+      background-color: #FFF6E0 !important;
+      box-shadow: 0 0 0 5px rgba(181, 143, 83, 0.28) !important;
+      transition: background-color 0.3s ease, box-shadow 0.3s ease;
+    }
+    @media (max-width: 768px) {
+      .rc-history-search-wrap {
+        max-width: 100%;
+        flex: 1 1 100%;
+      }
+      .rc-pagination-bar {
+        justify-content: center;
+        text-align: center;
+        padding: 10px 12px;
       }
     }
 
@@ -1168,6 +1386,88 @@ try {
     .archived-tenant-row:hover {
       background-color: rgba(232, 216, 176, 0.5) !important;
     }
+    #directoryArchivedView .archived-header-bar {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    #directoryArchivedView .archived-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    #directoryArchivedView .archived-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+    }
+    #directoryArchivedView .archived-search-wrap {
+      position: relative;
+      flex: 1 1 240px;
+      min-width: 200px;
+      max-width: 100%;
+    }
+    #directoryArchivedView .archived-search-input {
+      width: 100%;
+      box-sizing: border-box;
+      height: 38px;
+      padding: 8px 12px 8px 36px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #1f170f;
+      background: #FFFDF8;
+      border: 1.2px solid #2b2116;
+      border-radius: 8px;
+      outline: none;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    #directoryArchivedView .archived-search-input:focus {
+      border-color: #8C6D43;
+      box-shadow: 0 0 0 3px rgba(181, 143, 83, 0.22);
+    }
+    #directoryArchivedView .archived-filter-select {
+      box-sizing: border-box;
+      height: 38px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #1f170f;
+      background: #FFFDF8;
+      border: 1.2px solid #2b2116;
+      border-radius: 8px;
+      cursor: pointer;
+      outline: none;
+      flex: 0 1 auto;
+      min-width: 140px;
+      max-width: 100%;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    #directoryArchivedView .archived-filter-select:focus {
+      border-color: #8C6D43;
+      box-shadow: 0 0 0 3px rgba(181, 143, 83, 0.22);
+    }
+    @media (max-width: 768px) {
+      #directoryArchivedView .archived-tenants-beige-container {
+        padding: 16px 14px 20px;
+      }
+      #directoryArchivedView .archived-search-wrap {
+        flex: 1 1 100%;
+        min-width: 0;
+      }
+      #directoryArchivedView .archived-filter-select {
+        flex: 1 1 140px;
+        min-width: 0;
+      }
+      #directoryArchivedView .archived-main-action-btn {
+        flex: 0 0 auto;
+      }
+    }
     @media (max-width: 560px) {
       #addTenantModal .resident-reg-modal {
         padding: 24px 16px 22px;
@@ -1365,18 +1665,16 @@ try {
       <section id="sectionAnalytics" class="app-view-section active-section">
 
         <?php
-          $currentMonthPrefix = date('Y-m');
-          $thisMonthCollectedInit = 0.0;
-          foreach ($payments as $payItem) {
-              $payStatus = strtolower((string)($payItem['status'] ?? ''));
-              $payCycle = (string)($payItem['billing_cycle'] ?? '');
-              $payDate = (string)($payItem['payment_date'] ?? '');
-              if ($payStatus === 'approved') {
-                  if (str_starts_with($payCycle, $currentMonthPrefix) || str_starts_with($payDate, $currentMonthPrefix)) {
-                      $thisMonthCollectedInit += (float)($payItem['amount_paid'] ?? 0);
-                  }
-              }
-          }
+          $currentMonthPrefix = (new DateTimeImmutable('now', new DateTimeZone('Asia/Manila')))->format('Y-m');
+          $thisMonthCollectedStmt = $pdo->prepare("
+              SELECT COALESCE(SUM(CASE WHEN COALESCE(amount_paid, 0) > 0 THEN amount_paid ELSE COALESCE(amount_due, 0) END), 0)
+              FROM payments
+              WHERE status = 'approved'
+                AND billing_cycle IS NOT NULL
+                AND TO_CHAR(billing_cycle::date, 'YYYY-MM') = :ym
+          ");
+          $thisMonthCollectedStmt->execute([':ym' => $currentMonthPrefix]);
+          $thisMonthCollectedInit = (float)($thisMonthCollectedStmt->fetchColumn() ?: 0.0);
           $totalUnitsCountInit = count($units);
           $activeTicketsCountInit = count($activeTickets);
         ?>
@@ -1385,11 +1683,15 @@ try {
           /* Scoped 60-30-10 Warm Claymorphic Owner & BA Styles (#sectionAnalytics only) */
           #sectionAnalytics .owner-welcome-bar {
             display: flex;
-            align-items: flex-end;
+            align-items: center;
             justify-content: space-between;
             flex-wrap: wrap;
             gap: 12px 24px;
-            margin-bottom: 20px;
+            margin-bottom: 18px;
+          }
+          body.admin-warm-theme .dashboard-header-bar {
+            align-items: center;
+            margin-bottom: 18px;
           }
           #sectionAnalytics .owner-welcome-title {
             margin: 0;
@@ -2218,7 +2520,6 @@ try {
             <h1 class="owner-welcome-title">
               <span id="ownerGreetingPrefix"><?= htmlspecialchars($ownerGreetingText) ?></span>, <?= htmlspecialchars($ownerFirstName) ?>!
             </h1>
-            <p class="owner-welcome-sub">Owner Dashboard &amp; Business Analytics — rent collections, occupancy, cash flow projections, and tenant reliability.</p>
           </div>
           <div id="ownerLiveDateTime" class="owner-live-clock" aria-live="off"><?= htmlspecialchars($ownerClockDisplay) ?></div>
         </div>
@@ -2232,9 +2533,9 @@ try {
               <span class="kpi-pill-tag" id="kpiPaidTag"><?= number_format($initCollectionRate, 1) ?>% Paid</span>
             </div>
             <div>
-              <div class="kpi-value" id="kpiRevenue">₱<?= number_format($thisMonthCollectedInit > 0 ? $thisMonthCollectedInit : $initRentCollected, 2) ?></div>
+              <div class="kpi-value" id="kpiRevenue">₱<?= number_format($initRentCollected, 2) ?></div>
               <div class="kpi-subtitle" id="kpiRevenueSubtitle">
-                <?= $thisMonthCollectedInit > 0 ? 'This month (' . date('M Y') . ') · All-time: ₱' . number_format($initRentCollected, 2) : 'Approved rent collected (zero deductions)' ?>
+                <?= $thisMonthCollectedInit > 0 ? 'All-time verified · This month (' . date('M Y') . '): ₱' . number_format($thisMonthCollectedInit, 2) : 'All-time verified rent collected' ?>
               </div>
             </div>
           </div>
@@ -2266,7 +2567,7 @@ try {
             <div>
               <div class="kpi-value" id="kpiOpenRequestsCount"><?= $activeTicketsCountInit + count($pendingReports) ?></div>
               <div class="kpi-subtitle" id="kpiOpenRequestsSub">
-                <?= $activeTicketsCountInit ?> Maintenance · <?= count($pendingReports) ?> Tenant Request<?= count($pendingReports) === 1 ? '' : 's' ?>
+                <?= $activeTicketsCountInit ?> Maintenance · <?= count($pendingReports) ?> Tenant Report<?= count($pendingReports) === 1 ? '' : 's' ?>
               </div>
             </div>
           </div>
@@ -2464,96 +2765,45 @@ try {
           </div>
         </div>
 
-        <!-- MONTHLY RENT TIMELINE (FULL-WIDTH COLLAPSIBLE OVERVIEW) -->
-        <div class="ba-card" id="baCardMonthlyRent" style="margin-bottom: 24px;">
+        <!-- FULL-WIDTH UNIT COLLECTION & WATCHLIST (RECONCILED WITH TOTAL RENT COLLECTED) -->
+        <div class="ba-card" id="baCardUnitCollection" style="margin-bottom: 24px;">
           <div class="ba-card-head">
             <div>
-              <h2 class="ba-card-title">Monthly Rent Overview</h2>
-              <p class="ba-card-sub">Expected vs. paid rent per month</p>
+              <h2 class="ba-card-title">Unit Collection &amp; Watchlist</h2>
+              <p class="ba-card-sub">All-time verified rent collections, unpaid balance &amp; open requests by unit</p>
             </div>
             <div class="ba-card-head-actions">
-              <span class="widget-badge">Monthly Timeline</span>
+              <span class="widget-badge" id="baUnitCollectionBadge">All-Time Verified</span>
               <button type="button"
                       class="ba-chart-toggle-btn"
                       onclick="toggleDashboardChartCard(this)"
-                      title="Show/Hide Graph"
-                      aria-label="Show or hide Monthly Rent Overview graph"
+                      title="Show/Hide Unit Collection"
+                      aria-label="Show or hide Unit Collection and Watchlist"
                       aria-expanded="true">
                 <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
               </button>
             </div>
           </div>
+
           <div class="ba-card-collapsible">
             <div class="ba-card-collapsible-inner">
-              <div class="revenue-chart-stage" style="height: 255px; min-height: 230px;">
-                <canvas id="chartCollectionEfficiency"></canvas>
-                <div id="revenueChartEmptyState" class="chart-empty-overlay">
-                  <i data-lucide="bar-chart-3" style="width: 34px; height: 34px; color: var(--tr-golden-brown); margin-bottom: 10px;"></i>
-                  <div style="font-size: 14.5px; font-weight: 800; color: var(--tr-dark-brown);">No Monthly Rent Records Yet</div>
-                  <p style="font-size: 12.5px; color: var(--tr-text-muted); margin-top: 4px; max-width: 340px;">
-                    Once rent bills are created or tenants submit payments, your monthly rent summary will appear here.
-                  </p>
-                </div>
+              <div class="ba-table-wrap">
+                <table class="ba-data-table">
+                  <thead>
+                    <tr>
+                      <th>Unit</th>
+                      <th>Collected (All-Time)</th>
+                      <th>Unpaid</th>
+                      <th>Requests</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="baUnitOverviewTableBody">
+                    <tr><td colspan="5" style="text-align:center;color:#8C6D43;padding:24px;">Loading unit summary...</td></tr>
+                  </tbody>
+                  <tfoot id="baUnitOverviewTableFoot"></tfoot>
+                </table>
               </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- ROW 2 TABLES: PAYMENT RELIABILITY RISK & UNIT OVERVIEW (NO DUPLICATE CHARTS/LISTS) -->
-        <div class="ba-two-col-grid">
-          <!-- Payment Reliability Risk Table -->
-          <div class="ba-card">
-            <div class="ba-card-head">
-              <div>
-                <h2 class="ba-card-title">Payment Reliability Risk</h2>
-                <p class="ba-card-sub">Risk score from delays &amp; unpaid rent</p>
-              </div>
-              <span class="widget-badge" id="baRiskCountBadge">Delinquency Risk</span>
-            </div>
-
-            <div class="ba-table-wrap" id="baTenantRiskTableWrap">
-              <table class="ba-data-table">
-                <thead>
-                  <tr>
-                    <th>Tenant &amp; Unit</th>
-                    <th>Risk Score</th>
-                    <th>Unpaid Rent</th>
-                    <th>Avg Delay</th>
-                    <th>Rejected</th>
-                  </tr>
-                </thead>
-                <tbody id="baTenantRiskTableBody">
-                  <tr><td colspan="5" style="text-align:center;color:#8C6D43;padding:24px;">Loading payment reliability scores...</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Unit Collection & Watchlist Table -->
-          <div class="ba-card">
-            <div class="ba-card-head">
-              <div>
-                <h2 class="ba-card-title">Unit Collection &amp; Watchlist</h2>
-                <p class="ba-card-sub">Per-unit collections, balance &amp; open requests</p>
-              </div>
-              <span class="widget-badge">Unit Summary</span>
-            </div>
-
-            <div class="ba-table-wrap">
-              <table class="ba-data-table">
-                <thead>
-                  <tr>
-                    <th>Unit</th>
-                    <th>Collected</th>
-                    <th>Unpaid</th>
-                    <th>Requests</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody id="baUnitOverviewTableBody">
-                  <tr><td colspan="5" style="text-align:center;color:#8C6D43;padding:24px;">Loading unit summary...</td></tr>
-                </tbody>
-              </table>
             </div>
           </div>
         </div>
@@ -2583,7 +2833,6 @@ try {
         <div class="dashboard-header-bar">
           <div class="dashboard-title-group">
             <h1>Tenant Directory</h1>
-            <p>View residential units, real-time occupant payment status, and archived tenant records</p>
           </div>
         </div>
 
@@ -2711,33 +2960,32 @@ try {
             <div id="directoryArchivedView" role="tabpanel" aria-labelledby="btnTabArchivedDirectory" style="display: none;">
               <!-- Beige Container Box with Rounded Corners, Thin Dark Brown Border, and Drop Shadow -->
               <div class="archived-tenants-beige-container">
-                <div class="dashboard-header-bar" style="margin-bottom: 16px;">
-                  <div class="dashboard-title-group">
+                <div class="archived-header-bar">
+                  <div class="archived-title-row">
                     <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
                       <h2 style="font-size: 20px; font-weight: 800; color: #1f170f; margin: 0; font-family: 'Playfair Display', Georgia, serif;">Archived Tenant Accounts</h2>
-                      <span id="archivedTenantCountBadge" class="clay-badge" style="font-size: 12px; padding: 4px 12px; background: #fdf6ea; color: #56380E; border: 1.2px solid #2b2116; font-weight: 700; border-radius: 9999px;">0 Archived Records</span>
+                      <span id="archivedTenantCountBadge" class="clay-badge" style="font-size: 12px; padding: 4px 12px; background: #fdf6ea; color: #56380E; border: 1.2px solid #2b2116; font-weight: 700; border-radius: 9999px;"><?= (int)$archivedTenantsCount ?> Archived Record<?= (int)$archivedTenantsCount === 1 ? '' : 's' ?></span>
                     </div>
-                    <p style="font-size: 13px; color: #54412e; margin-top: 3px;">Preserved repository of deleted and moved-out tenant records with historical billing, receipts, and maintenance logs.</p>
                   </div>
-                  <div class="action-btn-group" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                    <div style="position: relative; min-width: 260px;">
-                      <input type="text" id="archivedTenantSearchInput" class="clay-input" placeholder="Search by name, email, or unit..." style="padding-left: 36px; font-size: 13px; background: #ffffff; border: 1.2px solid #2b2116; border-radius: 8px;" oninput="filterArchivedTenants(this.value)">
+                  <div class="archived-toolbar" id="archivedTenantsToolbar">
+                    <div class="archived-search-wrap">
+                      <input type="text" id="archivedTenantSearchInput" class="archived-search-input" placeholder="Search by name, email, or unit..." aria-label="Search archived tenants" oninput="applyArchivedFilters(true)">
                       <i data-lucide="search" aria-hidden="true" style="width: 17px; height: 17px; position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: #6e5539; pointer-events: none;"></i>
                     </div>
-                    <button type="button" class="archived-main-action-btn" onclick="loadArchivedTenants()" title="Refresh Archived Records">
+                    <select id="archivedUnitFilter" class="archived-filter-select" aria-label="Filter archived tenants by unit" onchange="applyArchivedFilters(true)">
+                      <option value="">All Units</option>
+                    </select>
+                    <select id="archivedMoveOutFilter" class="archived-filter-select" aria-label="Filter archived tenants by move-out month" onchange="applyArchivedFilters(true)">
+                      <option value="">All Move-Out Dates</option>
+                    </select>
+                    <select id="archivedSortOrder" class="archived-filter-select" aria-label="Sort archived tenants by move-out date" onchange="applyArchivedFilters(true)">
+                      <option value="newest">Newest Move-Out</option>
+                      <option value="oldest">Oldest Move-Out</option>
+                    </select>
+                    <button type="button" class="archived-main-action-btn" onclick="refreshArchivedTenants()" title="Refresh Archived Records">
                       <i data-lucide="refresh-cw" class="w-4 h-4" aria-hidden="true"></i>
                       <span>Refresh</span>
                     </button>
-                  </div>
-                </div>
-
-                <!-- Archived Notice Banner -->
-                <div class="alert-clay alert-clay-info" style="margin-bottom: 18px; padding: 12px 18px; background: #fffcf7; border: 1.2px solid #2b2116; border-radius: 12px; box-shadow: 0 2px 4px rgba(0,0,0,0.06);">
-                  <div class="alert-icon-clay" style="color: #6e5539;">
-                    <i data-lucide="info" class="w-5 h-5" aria-hidden="true"></i>
-                  </div>
-                  <div class="alert-body-clay" style="font-size: 13px; color: #3b2b1d; line-height: 1.5;">
-                    <strong>Data Integrity Guarantee:</strong> Moving out and archiving a tenant preserves all payment receipts, billing history, and maintenance records permanently for accounting and auditing.
                   </div>
                 </div>
 
@@ -2772,6 +3020,7 @@ try {
                             $rowContact = htmlspecialchars($row['phone'] ?? '—', ENT_QUOTES, 'UTF-8');
                             $rowMoveIn = htmlspecialchars(!empty($row['move_in_date']) ? date('M j, Y', strtotime($row['move_in_date'])) : '—', ENT_QUOTES, 'UTF-8');
                             $rowMoveOut = htmlspecialchars(!empty($row['move_out_date']) ? date('M j, Y', strtotime($row['move_out_date'])) : (!empty($row['deleted_at']) ? date('M j, Y', strtotime($row['deleted_at'])) : 'Not set'), ENT_QUOTES, 'UTF-8');
+                            $rowMoveOutRaw = !empty($row['move_out_date']) ? $row['move_out_date'] : ($row['deleted_at'] ?? '');
                             $rowAvatar = htmlspecialchars($row['avatar_url'] ?? '', ENT_QUOTES, 'UTF-8');
                             $initial = strtoupper(mb_substr($row['name'] ?: 'T', 0, 1, 'UTF-8'));
                           ?>
@@ -2785,6 +3034,7 @@ try {
                                 data-contact="<?= $rowContact ?>"
                                 data-move-in="<?= $rowMoveIn ?>"
                                 data-move-out="<?= $rowMoveOut ?>"
+                                data-move-out-raw="<?= htmlspecialchars($rowMoveOutRaw, ENT_QUOTES, 'UTF-8') ?>"
                                 data-avatar="<?= $rowAvatar ?>"
                                 title="Click to view archived tenant details"
                                 style="border-bottom: 1px solid rgba(166, 180, 204, 0.25);">
@@ -2817,6 +3067,7 @@ try {
                     </table>
                   </div>
                 </div>
+                <div id="archivedTenantsPagination" class="rc-pagination-bar" style="display: none;"></div>
               </div> <!-- /.archived-tenants-beige-container -->
             </div> <!-- /#directoryArchivedView -->
           </div>
@@ -2830,7 +3081,6 @@ try {
         <div class="dashboard-header-bar">
           <div class="dashboard-title-group">
             <h1>Maintenance Requests</h1>
-            <p>See and manage fixes needed across your rental units</p>
           </div>
         </div>
 
@@ -2886,6 +3136,44 @@ try {
 
             <!-- PANE 2: COMPLETED MAINTENANCE -->
             <div id="paneCompletedTickets" role="tabpanel" aria-labelledby="btnTabCompletedTickets" style="display: none;">
+              <div class="kanban-toolbar" style="margin-bottom: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
+                <div class="kanban-toolbar-hint">
+                  <span>Completed Maintenance Archive</span>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                  <div class="kanban-filter-wrap" style="min-width: 145px;">
+                    <select id="completedTicketsCategoryFilter"
+                            class="kanban-filter-select"
+                            aria-label="Filter completed fixes by category"
+                            onchange="renderCompletedTicketsView(true)"
+                            style="min-width: 145px; padding: 7px 30px 7px 12px; font-size: 12.5px;">
+                      <option value="all">All Categories</option>
+                      <option value="plumbing">Plumbing</option>
+                      <option value="electrical">Electrical</option>
+                      <option value="appliance">Appliance</option>
+                      <option value="structural">Structural</option>
+                      <option value="carpentry">Carpentry</option>
+                      <option value="general">General</option>
+                    </select>
+                    <span class="kanban-filter-caret" aria-hidden="true">▼</span>
+                  </div>
+                  <div class="rc-history-search-wrap">
+                    <input type="text"
+                           id="completedTicketsSearchInput"
+                           class="rc-history-search-input"
+                           placeholder="Search #MT-ID, tenant, unit, issue, date..."
+                           aria-label="Search completed fixes"
+                           oninput="renderCompletedTicketsView(true)">
+                    <i data-lucide="search" class="rc-history-search-icon" aria-hidden="true"></i>
+                  </div>
+                  <button type="button" class="clay-btn clay-btn-secondary" onclick="resetCompletedTicketsFilters()" style="padding: 7px 14px; font-size: 12.5px; border-radius: 8px; font-weight: 700;">
+                    ↺ Reset
+                  </button>
+                  <span id="completedTicketsCountBadge" class="clay-badge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-size: 11.5px; font-weight: 800; padding: 7px 14px; border-radius: 8px;">
+                    Showing <?= count($completedTickets) ?> Records
+                  </span>
+                </div>
+              </div>
               <div class="maintenance-completed-card">
                 <div style="overflow-x: auto;">
                   <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 13.5px;">
@@ -2954,6 +3242,7 @@ try {
                   </table>
                 </div>
               </div>
+              <div id="completedTicketsPagination" class="rc-pagination-bar" style="display: none;"></div>
             </div>
           </div>
         </div>
@@ -2965,14 +3254,13 @@ try {
 
         <div class="dashboard-header-bar">
           <div class="dashboard-title-group">
-            <h1>Tenant Requests</h1>
-            <p>Review tenant requests for extra occupants, pets, unit changes, and general questions</p>
+            <h1>Tenant Reports</h1>
           </div>
         </div>
 
         <!-- PERSISTENT TABBED FOLDER CONTAINER -->
         <div class="maintenance-folder-shell" id="reportsFolderShell">
-          <div class="maintenance-folder-tabs" role="tablist" aria-label="Tenant Request Views">
+          <div class="maintenance-folder-tabs" role="tablist" aria-label="Tenant Report Views">
             <button type="button"
                     class="maintenance-folder-tab active"
                     id="btnTabPendingReports"
@@ -2990,29 +3278,57 @@ try {
                     aria-selected="false"
                     aria-controls="paneReviewedReports"
                     onclick="switchReportTab('reviewed')">
-              <span>Reviewed Requests</span>
+              <span>Reviewed Reports</span>
               <span id="reviewedReportsCountBadge" class="folder-tab-count"><?= count($reviewedReports) ?></span>
             </button>
           </div>
 
           <div class="maintenance-folder-body" id="reportsFolderBody">
-            <div class="kanban-toolbar">
-              <div class="kanban-toolbar-hint">
-                <span id="reportsFolderStateLabel">Pending Tenant Requests</span>
+            <div class="kanban-toolbar" id="reportsUnifiedToolbar">
+              <div class="kanban-toolbar-hint" style="display: inline-flex; align-items: center; flex-wrap: wrap; gap: 10px;">
+                <span id="reportsFolderStateLabel">Pending Tenant Reports</span>
+                <span id="reviewedReportsToolbarCount" class="clay-badge" style="display: none; background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-size: 11.5px; font-weight: 800; padding: 6px 12px; border-radius: 8px;">
+                  Showing <?= count($reviewedReports) ?> Records
+                </span>
               </div>
-              <div class="kanban-filter-wrap">
-                <select id="reportsCategoryFilter"
-                        class="kanban-filter-select"
-                        aria-label="Filter requests by category"
-                        onchange="renderReportsFolderViews()">
-                  <option value="ALL">All Categories</option>
-                  <option value="Additional Occupant Registration">Additional Occupant Registration</option>
-                  <option value="Pet Adoption/Registration">Pet Adoption/Registration</option>
-                  <option value="Unit Customization/Modification">Unit Customization/Modification</option>
-                  <option value="General Inquiry">General Inquiry</option>
-                  <option value="Other...">Other...</option>
-                </select>
-                <span class="kanban-filter-caret" aria-hidden="true">▼</span>
+              <div id="reportsUnifiedControls">
+                <div class="rc-history-search-wrap" id="reviewedReportsSearchWrap" style="display: none;">
+                  <input type="text"
+                         id="reviewedReportsSearchInput"
+                         class="rc-history-search-input"
+                         placeholder="Search #GR-ID, tenant, unit, category, status..."
+                         aria-label="Search reviewed reports"
+                         oninput="renderReportsFolderViews(true)">
+                  <i data-lucide="search" class="rc-history-search-icon" aria-hidden="true"></i>
+                </div>
+                <div class="kanban-filter-wrap">
+                  <select id="reportsCategoryFilter"
+                          class="kanban-filter-select"
+                          aria-label="Filter reports by category"
+                          onchange="renderReportsFolderViews(true)">
+                    <option value="ALL">All Categories</option>
+                    <option value="Additional Occupant Registration">Additional Occupant Registration</option>
+                    <option value="Pet Adoption/Registration">Pet Adoption/Registration</option>
+                    <option value="Unit Customization/Modification">Unit Customization/Modification</option>
+                    <option value="General Inquiry">General Inquiry</option>
+                    <option value="Other...">Other...</option>
+                  </select>
+                  <span class="kanban-filter-caret" aria-hidden="true">▼</span>
+                </div>
+                <div class="kanban-filter-wrap" id="reviewedReportsStatusWrap" style="display: none; min-width: 130px;">
+                  <select id="reviewedReportsStatusFilter"
+                          class="kanban-filter-select"
+                          aria-label="Filter reviewed reports by status"
+                          onchange="renderReportsFolderViews(true)">
+                    <option value="all">All Statuses</option>
+                    <option value="approved">Approved</option>
+                    <option value="rejected">Rejected</option>
+                  </select>
+                  <span class="kanban-filter-caret" aria-hidden="true">▼</span>
+                </div>
+                <button type="button" id="reviewedReportsResetBtn" class="clay-btn clay-btn-secondary" onclick="resetReviewedReportsFilters()" style="display: none; padding: 0 14px; font-size: 12.5px; border-radius: 8px; font-weight: 700;">
+                  ↺ Reset
+                </button>
               </div>
             </div>
 
@@ -3030,10 +3346,10 @@ try {
                   <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 13.5px;">
                     <thead>
                       <tr style="border-bottom: 2px solid rgba(166, 180, 204, 0.3); color: #422B0B; font-weight: 800; background: #EFE3CC;">
-                        <th style="padding: 14px 16px;">Request Number</th>
+                        <th style="padding: 14px 16px;">Report Number</th>
                         <th style="padding: 14px 16px;">Tenant Name</th>
                         <th style="padding: 14px 16px;">Unit</th>
-                        <th style="padding: 14px 16px;">Request Description</th>
+                        <th style="padding: 14px 16px;">Report Description</th>
                         <th style="padding: 14px 16px;">Date Submitted</th>
                         <th style="padding: 14px 16px;">Status</th>
                       </tr>
@@ -3042,14 +3358,15 @@ try {
                       <tr id="emptyReviewedReportsRow">
                         <td colspan="6" style="text-align: center; padding: 42px 14px; color: var(--text-muted); font-size: 14px;">
                           <div style="margin-bottom: 8px; display: flex; justify-content: center; color: #94a3b8;"><i data-lucide="clipboard-list" class="w-8 h-8" aria-hidden="true"></i></div>
-                          <strong>No reviewed tenant requests yet.</strong>
-                          <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">Approved and rejected requests will appear here for historical review.</div>
+                          <strong>No reviewed tenant reports yet.</strong>
+                          <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">Approved and rejected reports will appear here for historical review.</div>
                         </td>
                       </tr>
                     </tbody>
                   </table>
                 </div>
               </div>
+              <div id="reviewedReportsPagination" class="rc-pagination-bar" style="display: none;"></div>
             </div>
           </div>
         </div>
@@ -3061,7 +3378,6 @@ try {
         <div class="dashboard-header-bar">
           <div class="dashboard-title-group">
             <h1>Rent Payments &amp; Approvals</h1>
-            <p>Check tenant payment slips, approve rent payments, and view past payment records</p>
           </div>
         </div>
 
@@ -3255,9 +3571,9 @@ try {
                   <div style="display: flex; align-items: center; gap: 6px;">
                     <label for="paymentFilterStatus" style="font-size: 12px; font-weight: 700; color: #56380E;">Status:</label>
                     <div class="kanban-filter-wrap" style="min-width: 125px;">
-                      <select id="paymentFilterStatus" class="kanban-filter-select" onchange="applyPaymentFilters()" style="min-width: 125px; padding: 7px 30px 7px 12px; font-size: 12.5px;">
+                      <select id="paymentFilterStatus" class="kanban-filter-select" onchange="applyPaymentFilters(true)" style="min-width: 125px; padding: 7px 30px 7px 12px; font-size: 12.5px;">
                         <option value="all">All Statuses</option>
-                        <option value="approved">Approved</option>
+                        <option value="approved">Verified</option>
                         <option value="rejected">Rejected</option>
                         <option value="unpaid">Unpaid</option>
                         <option value="pending_setup">Awaiting Setup</option>
@@ -3270,7 +3586,7 @@ try {
                   <div style="display: flex; align-items: center; gap: 6px;">
                     <label for="paymentFilterMonth" style="font-size: 12px; font-weight: 700; color: #56380E;">Month:</label>
                     <div class="kanban-filter-wrap" style="min-width: 125px;">
-                      <select id="paymentFilterMonth" class="kanban-filter-select" onchange="applyPaymentFilters()" style="min-width: 125px; padding: 7px 30px 7px 12px; font-size: 12.5px;">
+                      <select id="paymentFilterMonth" class="kanban-filter-select" onchange="applyPaymentFilters(true)" style="min-width: 125px; padding: 7px 30px 7px 12px; font-size: 12.5px;">
                         <option value="all">All Months</option>
                         <option value="01">January</option>
                         <option value="02">February</option>
@@ -3293,7 +3609,7 @@ try {
                   <div style="display: flex; align-items: center; gap: 6px;">
                     <label for="paymentFilterYear" style="font-size: 12px; font-weight: 700; color: #56380E;">Year:</label>
                     <div class="kanban-filter-wrap" style="min-width: 105px;">
-                      <select id="paymentFilterYear" class="kanban-filter-select" onchange="applyPaymentFilters()" style="min-width: 105px; padding: 7px 30px 7px 12px; font-size: 12.5px;">
+                      <select id="paymentFilterYear" class="kanban-filter-select" onchange="applyPaymentFilters(true)" style="min-width: 105px; padding: 7px 30px 7px 12px; font-size: 12.5px;">
                         <option value="all">All Years</option>
                         <?php foreach ($availablePaymentYears as $yr): ?>
                           <option value="<?= htmlspecialchars($yr) ?>"><?= htmlspecialchars($yr) ?></option>
@@ -3304,9 +3620,9 @@ try {
                   </div>
 
                   <!-- Search Input -->
-                  <div style="position: relative; min-width: 180px;">
-                    <input type="text" id="paymentHistorySearchInput" class="clay-input" placeholder="Search tenant or unit..." style="padding: 7px 12px 7px 32px; font-size: 12.5px; border-radius: 8px; font-weight: 600; width: 100%; box-sizing: border-box; border: 1px solid rgba(86, 56, 14, 0.35); background: #FFFDF8;" oninput="applyPaymentFilters()">
-                    <i data-lucide="search" aria-hidden="true" style="width: 14px; height: 14px; position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: #6e5539; pointer-events: none;"></i>
+                  <div class="rc-history-search-wrap">
+                    <input type="text" id="paymentHistorySearchInput" class="rc-history-search-input" placeholder="Search tenant, unit, ref, method, amount, date..." aria-label="Search payment history" oninput="applyPaymentFilters(true)">
+                    <i data-lucide="search" class="rc-history-search-icon" aria-hidden="true"></i>
                   </div>
 
                   <button type="button" class="clay-btn clay-btn-secondary" onclick="resetPaymentFilters()" style="padding: 7px 14px; font-size: 12.5px; border-radius: 8px; font-weight: 700;" title="Reset filters to show all records">
@@ -3355,6 +3671,9 @@ try {
                         $pmDateFmt = !empty($pmDateRaw) ? date('M j, Y', strtotime($pmDateRaw)) : '—';
                         $pmRefDisplay = '#PAY-' . str_pad((string)$pm['id'], 4, '0', STR_PAD_LEFT);
                         $pmStatusNorm = strtolower(trim((string)($pm['status'] ?? '')));
+                        $pmRawMethod = trim((string)($pm['payment_method'] ?? ''));
+                        $pmExtraRef = trim((string)($pm['reference_number'] ?? ''));
+                        $pmSearchHaystack = strtolower(trim($pmRefDisplay . ' ' . $pmExtraRef . ' ' . ($pm['tenant_name'] ?? '') . ' ' . $pmUnitLabel . ' ' . $pmRawMethod . ' ' . $pmPeriodStr . ' ' . number_format($pmAmountVal, 2) . ' ' . $pmAmountVal . ' ' . $pmDateFmt . ' ' . $pmStatusNorm));
                       ?>
                       <tr class="clickable-payment-row payment-record-row"
                           id="payment-row-<?= $pm['id'] ?>"
@@ -3365,6 +3684,7 @@ try {
                           data-month="<?= !empty($pm['billing_cycle']) ? date('m', strtotime($pm['billing_cycle'])) : '' ?>"
                           data-year="<?= !empty($pm['billing_cycle']) ? date('Y', strtotime($pm['billing_cycle'])) : '' ?>"
                           data-status="<?= htmlspecialchars($pm['status']) ?>"
+                          data-search="<?= htmlspecialchars($pmSearchHaystack) ?>"
                           style="border-bottom: 1px solid rgba(166, 180, 204, 0.15);"
                           onclick="openPaymentDetailsModal(<?= htmlspecialchars(json_encode($pm), ENT_QUOTES, 'UTF-8') ?>)"
                           title="Click to view detailed payment verification &amp; audit">
@@ -3417,7 +3737,7 @@ try {
                       <?php endforeach; ?>
                       <tr id="paymentNoFilterResultsRow" style="display: none;">
                         <td colspan="6" style="text-align: center; padding: 32px 14px; color: var(--text-muted); font-size: 13.5px;">
-                          No payment records match the selected filters. <a href="javascript:void(0)" onclick="resetPaymentFilters()" style="color: var(--clay-primary); font-weight: 700; text-decoration: underline;">Reset filters</a>
+                          No matching records found. <a href="javascript:void(0)" onclick="resetPaymentFilters()" style="color: var(--clay-primary); font-weight: 700; text-decoration: underline;">Reset filters</a>
                         </td>
                       </tr>
                       <?php endif; ?>
@@ -3425,6 +3745,7 @@ try {
                   </table>
                 </div>
               </div>
+              <div id="paymentHistoryPagination" class="rc-pagination-bar" style="display: none;"></div>
             </div>
           </div>
         </div>
@@ -3519,7 +3840,7 @@ try {
                     </div>
                     <div class="tararent-info-field">
                       <span class="tararent-field-label">Residential Address</span>
-                      <span class="tararent-field-value"><?= htmlspecialchars($user['address'] ?? 'TaraRent Residences, Batangas') ?></span>
+                      <span class="tararent-field-value"><?= htmlspecialchars(!empty($user['address']) ? $user['address'] : 'Namunga, Rosario, Batangas') ?></span>
                     </div>
                     <div class="tararent-info-field">
                       <span class="tararent-field-label">Phone Number</span>
@@ -5474,6 +5795,10 @@ try {
         }
       }
 
+      if (typeof applyGlobalSearchToActiveSection === 'function' && typeof getActiveUniversalSearchQuery === 'function') {
+        applyGlobalSearchToActiveSection(getActiveUniversalSearchQuery());
+      }
+
       // Synchronize profile name elements
       updateProfileSettingsVisibility(false);
 
@@ -6512,6 +6837,7 @@ try {
             statusContainer.style.border = '1px solid #a7f3d0';
           }
           showToast(result.message || "Tenant account created successfully! Account details have been sent to the tenant's email address.", "success");
+          if (typeof loadDashboardAnalytics === 'function') loadDashboardAnalytics();
 
           // Transition delay so user experiences the success feedback
           setTimeout(() => {
@@ -8147,7 +8473,49 @@ try {
     let cachedArchivedTenants = [];
     let isArchivedTenantsLoading = false;
 
-    async function loadArchivedTenants(searchQuery = '') {
+    function normalizeArchivedUnitLabel(rawUnit) {
+      const val = String(rawUnit || '').trim();
+      if (!val || val.toLowerCase() === 'unit n/a') return 'Unit N/A';
+      if (/^\d+$/.test(val)) return `Unit ${val}`;
+      return val;
+    }
+
+    function parseArchivedSortTimestamp(rawDate) {
+      if (!rawDate) return 0;
+      const str = String(rawDate).trim();
+      if (!str) return 0;
+      const isoLike = str.includes('T') ? str : str.replace(' ', 'T');
+      const parsed = Date.parse(isoLike);
+      if (!Number.isNaN(parsed)) return parsed;
+      const fallback = Date.parse(str);
+      return Number.isNaN(fallback) ? 0 : fallback;
+    }
+
+    function seedArchivedTenantsFromDom() {
+      if (cachedArchivedTenants.length > 0) return cachedArchivedTenants;
+      const rows = Array.from(document.querySelectorAll('#archivedTenantsTableBody tr.archived-tenant-row'));
+      if (rows.length === 0) return cachedArchivedTenants;
+      cachedArchivedTenants = rows.map(tr => {
+        const rawMoveOut = (tr.dataset.moveOutRaw || '').trim();
+        const unitLabel = normalizeArchivedUnitLabel(tr.dataset.unit || '');
+        return {
+          id: parseInt(tr.dataset.id || '0', 10) || 0,
+          name: tr.dataset.name || '',
+          archived_unit_number: unitLabel,
+          email: tr.dataset.email || '',
+          phone: tr.dataset.contact || '',
+          formatted_move_in: tr.dataset.moveIn || '—',
+          formatted_move_out: tr.dataset.moveOut || 'Not set',
+          move_out_date: rawMoveOut ? rawMoveOut.substring(0, 10) : '',
+          deleted_at: rawMoveOut,
+          profile_picture: tr.dataset.avatar || ''
+        };
+      });
+      populateArchivedFilterDropdowns(cachedArchivedTenants);
+      return cachedArchivedTenants;
+    }
+
+    async function loadArchivedTenants(preserveCurrentFilters = true) {
       if (isArchivedTenantsLoading) return;
       isArchivedTenantsLoading = true;
 
@@ -8155,7 +8523,7 @@ try {
       const countBadge = document.getElementById('archivedTenantCountBadge');
       const dirBadge = document.getElementById('directoryArchivedCountBadge');
 
-      if (tbody && !searchQuery) {
+      if (tbody && cachedArchivedTenants.length === 0) {
         tbody.innerHTML = `
           <tr>
             <td colspan="6" style="text-align: center; padding: 36px 14px; color: var(--text-muted); font-size: 13.5px;">
@@ -8167,22 +8535,24 @@ try {
       }
 
       try {
-        const url = 'api/tenant_directory_api.php?action=list_archived&search=' + encodeURIComponent(searchQuery);
+        const url = 'api/tenant_directory_api.php?action=list_archived';
         const res = await fetch(url);
         const data = await res.json();
 
         if (res.ok && data.status === 'success') {
-          cachedArchivedTenants = data.archived_tenants || [];
+          cachedArchivedTenants = (data.archived_tenants || []).map(t => ({
+            ...t,
+            archived_unit_number: normalizeArchivedUnitLabel(t.archived_unit_number || '')
+          }));
           const count = cachedArchivedTenants.length;
 
           if (countBadge) countBadge.textContent = `${count} Archived Record${count === 1 ? '' : 's'}`;
           if (dirBadge) dirBadge.textContent = count;
-          if (!searchQuery) {
-            const ovArch = document.getElementById('overviewArchivedTenants');
-            if (ovArch) ovArch.textContent = String(count);
-          }
+          const ovArch = document.getElementById('overviewArchivedTenants');
+          if (ovArch) ovArch.textContent = String(count);
 
-          renderArchivedTenantsTable(cachedArchivedTenants);
+          populateArchivedFilterDropdowns(cachedArchivedTenants);
+          applyArchivedFilters(!preserveCurrentFilters);
         } else {
           if (tbody) {
             tbody.innerHTML = `
@@ -8196,7 +8566,7 @@ try {
         }
       } catch (err) {
         console.error('Error loading archived tenants:', err);
-        if (tbody) {
+        if (tbody && cachedArchivedTenants.length === 0) {
           tbody.innerHTML = `
             <tr>
               <td colspan="6" style="text-align: center; padding: 32px 14px; color: #ef4444; font-size: 13.5px;">
@@ -8210,12 +8580,116 @@ try {
       }
     }
 
-    let searchArchivedTimeout = null;
-    function filterArchivedTenants(val) {
-      if (searchArchivedTimeout) clearTimeout(searchArchivedTimeout);
-      searchArchivedTimeout = setTimeout(() => {
-        loadArchivedTenants(val.trim());
-      }, 300);
+    function refreshArchivedTenants() {
+      loadArchivedTenants(true);
+    }
+
+    /**
+     * Combined search + unit filter + move-out month filter + sort + pagination for archived tenants.
+     */
+    function applyArchivedFilters(resetPage = true) {
+      seedArchivedTenantsFromDom();
+      if (resetPage && typeof ownerPaginationState !== 'undefined') {
+        ownerPaginationState.archivedTenants = 1;
+      }
+
+      const localQuery = (document.getElementById('archivedTenantSearchInput')?.value || '').trim().toLowerCase();
+      const globalQuery = (typeof getActiveUniversalSearchQuery === 'function') ? getActiveUniversalSearchQuery() : '';
+      const unitFilter = (document.getElementById('archivedUnitFilter')?.value || '').trim();
+      const moveOutFilter = (document.getElementById('archivedMoveOutFilter')?.value || '').trim();
+      const sortOrder = (document.getElementById('archivedSortOrder')?.value || 'newest');
+
+      const allRecords = cachedArchivedTenants || [];
+      let filtered = allRecords.filter(t => {
+        const tUnit = normalizeArchivedUnitLabel(t.archived_unit_number || '');
+        const haystack = [
+          t.name, t.email, t.phone, tUnit,
+          t.formatted_move_in, t.formatted_move_out, t.formatted_deleted_at
+        ].filter(Boolean).join(' ').toLowerCase();
+
+        if (localQuery && typeof matchesSearchTokens === 'function' && !matchesSearchTokens(haystack, localQuery)) {
+          return false;
+        }
+        if (globalQuery && typeof matchesSearchTokens === 'function' && !matchesSearchTokens(haystack, globalQuery)) {
+          return false;
+        }
+        if (unitFilter && tUnit.toLowerCase() !== unitFilter.toLowerCase()) {
+          return false;
+        }
+        if (moveOutFilter) {
+          const rawDate = String(t.move_out_date || t.deleted_at || '').trim();
+          if (!rawDate || rawDate.substring(0, 7) !== moveOutFilter) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        const dA = parseArchivedSortTimestamp(a.move_out_date || a.deleted_at || '');
+        const dB = parseArchivedSortTimestamp(b.move_out_date || b.deleted_at || '');
+        if (dA !== dB) {
+          return sortOrder === 'oldest' ? (dA - dB) : (dB - dA);
+        }
+        const idA = parseInt(a.id || '0', 10) || 0;
+        const idB = parseInt(b.id || '0', 10) || 0;
+        return sortOrder === 'oldest' ? (idA - idB) : (idB - idA);
+      });
+
+      const hasActiveCriteria = Boolean(localQuery || globalQuery || unitFilter || moveOutFilter);
+      const countBadge = document.getElementById('archivedTenantCountBadge');
+      if (countBadge) {
+        const total = allRecords.length;
+        if (hasActiveCriteria) {
+          countBadge.textContent = `${filtered.length} of ${total} Record${total === 1 ? '' : 's'}`;
+        } else {
+          countBadge.textContent = `${total} Archived Record${total === 1 ? '' : 's'}`;
+        }
+      }
+
+      renderArchivedTenantsTable(filtered, hasActiveCriteria);
+    }
+
+    /**
+     * Populate the Unit and Move-Out Date filter dropdowns from cached data.
+     */
+    function populateArchivedFilterDropdowns(tenants) {
+      const unitSelect = document.getElementById('archivedUnitFilter');
+      const moveOutSelect = document.getElementById('archivedMoveOutFilter');
+      if (!unitSelect || !moveOutSelect) return;
+
+      const prevUnit = unitSelect.value;
+      const prevMoveOut = moveOutSelect.value;
+
+      const unitSet = new Set();
+      (tenants || []).forEach(t => {
+        const u = normalizeArchivedUnitLabel(t.archived_unit_number || '');
+        if (u && u !== 'Unit N/A') unitSet.add(u);
+      });
+      const sortedUnits = Array.from(unitSet).sort((a, b) => {
+        const nA = parseInt(a.replace(/\D/g, ''), 10) || 0;
+        const nB = parseInt(b.replace(/\D/g, ''), 10) || 0;
+        return nA - nB || a.localeCompare(b);
+      });
+      unitSelect.innerHTML = '<option value="">All Units</option>' +
+        sortedUnits.map(u => `<option value="${escapeHtml(u)}"${u === prevUnit ? ' selected' : ''}>${escapeHtml(u)}</option>`).join('');
+
+      const monthSet = new Map();
+      const monthNames = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      (tenants || []).forEach(t => {
+        const raw = String(t.move_out_date || t.deleted_at || '').trim();
+        if (!raw) return;
+        const ym = raw.substring(0, 7);
+        if (/^\d{4}-\d{2}$/.test(ym) && !monthSet.has(ym)) {
+          const [yyyy, mm] = ym.split('-');
+          const monthIdx = parseInt(mm, 10) - 1;
+          const label = (monthNames[monthIdx] || mm) + ' ' + yyyy;
+          monthSet.set(ym, label);
+        }
+      });
+      const sortedMonths = Array.from(monthSet.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+      moveOutSelect.innerHTML = '<option value="">All Move-Out Dates</option>' +
+        sortedMonths.map(([val, label]) => `<option value="${escapeHtml(val)}"${val === prevMoveOut ? ' selected' : ''}>${escapeHtml(label)}</option>`).join('');
     }
 
     function exportArchivedTenantsToCSV() {
@@ -8248,25 +8722,53 @@ try {
       showToast('Archived tenants successfully exported to CSV.', 'success');
     }
 
-    function renderArchivedTenantsTable(tenants) {
+    function renderArchivedTenantsTable(tenants, isFiltered = false) {
       const tbody = document.getElementById('archivedTenantsTableBody');
+      const pagContainer = document.getElementById('archivedTenantsPagination');
       if (!tbody) return;
 
-      if (!tenants || tenants.length === 0) {
+      const list = Array.isArray(tenants) ? tenants : [];
+      if (list.length === 0) {
+        const emptyMsg = isFiltered
+          ? 'No archived tenants match your selected filter.'
+          : 'No archived tenant accounts found.';
+        const emptySubMsg = isFiltered
+          ? 'Try adjusting your search or filter criteria.'
+          : 'Moved-out and settled tenant records will appear here with full historical logs.';
         tbody.innerHTML = `
           <tr>
             <td colspan="6" style="text-align: center; padding: 42px 14px; color: var(--text-muted); font-size: 13.5px;">
-              <div style="margin-bottom: 8px; display: flex; justify-content: center; color: #94a3b8;">${window.rcIcon('folder-open', 'w-7 h-7')}</div>
-              <strong>No archived tenant accounts found.</strong>
-              <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">Moved-out and settled tenant records will appear here with full historical logs.</div>
+              <div style="margin-bottom: 8px; display: flex; justify-content: center; color: #94a3b8;">${window.rcIcon ? window.rcIcon('folder-open', 'w-7 h-7') : ''}</div>
+              <strong>${emptyMsg}</strong>
+              <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">${emptySubMsg}</div>
             </td>
           </tr>
         `;
+        if (pagContainer) {
+          pagContainer.style.display = 'none';
+          pagContainer.innerHTML = '';
+        }
         return;
       }
 
+      const pageSize = (typeof getResponsivePageSize === 'function') ? getResponsivePageSize() : 8;
+      const curPage = (typeof ownerPaginationState !== 'undefined' && ownerPaginationState.archivedTenants) ? ownerPaginationState.archivedTenants : 1;
+      const pagInfo = (typeof renderRcPaginationControls === 'function')
+        ? renderRcPaginationControls(pagContainer, list.length, curPage, pageSize, (nextPage) => {
+            if (typeof ownerPaginationState !== 'undefined') {
+              ownerPaginationState.archivedTenants = nextPage;
+            }
+            renderArchivedTenantsTable(list, isFiltered);
+          })
+        : { page: 1, startIdx: 0, endIdx: list.length };
+
+      if (typeof ownerPaginationState !== 'undefined') {
+        ownerPaginationState.archivedTenants = pagInfo.page;
+      }
+      const pagedTenants = list.slice(pagInfo.startIdx, pagInfo.endIdx);
+
       let html = '';
-      tenants.forEach(t => {
+      pagedTenants.forEach(t => {
         const initial = (t.name ? t.name.charAt(0) : 'T').toUpperCase();
         const avatarSrc = resolveTenantAvatarSrc(t);
         const avatarHtml = avatarSrc
@@ -8288,6 +8790,7 @@ try {
               data-contact="${escapeHtml(t.phone || '—')}"
               data-move-in="${escapeHtml(moveInFormatted)}"
               data-move-out="${escapeHtml(moveOutFormatted)}"
+              data-move-out-raw="${escapeHtml(t.move_out_date || t.deleted_at || '')}"
               data-avatar="${escapeHtml(t.profile_picture || '')}"
               title="Click to view full archived tenant details"
               style="border-bottom: 1px solid rgba(166, 180, 204, 0.25);">
@@ -8824,6 +9327,9 @@ try {
           if (typeof loadTenantsDirectory === 'function') {
             loadTenantsDirectory();
           }
+          if (typeof loadDashboardAnalytics === 'function') {
+            loadDashboardAnalytics();
+          }
         } else {
           showToast(data.message || 'Failed to restore tenant account.', 'error');
         }
@@ -8870,6 +9376,9 @@ try {
           showToast(data.message || `Tenant account '${tenantName}' permanently deleted.`);
           closeArchivedTenantModal();
           loadArchivedTenants();
+          if (typeof loadDashboardAnalytics === 'function') {
+            loadDashboardAnalytics();
+          }
           return { ok: true, message: data.message };
         } else {
           const errMsg = data.message || 'Failed to permanently delete tenant account.';
@@ -9067,6 +9576,119 @@ try {
       }
     }
 
+    function getResponsivePageSize() {
+      return window.innerWidth <= 768 ? 5 : 8;
+    }
+
+    const ownerPaginationState = {
+      completedTickets: 1,
+      reviewedReports: 1,
+      paymentHistory: 1,
+      archivedTenants: 1
+    };
+
+    function getActiveUniversalSearchQuery() {
+      const el = document.getElementById('ownerGlobalSearchInput');
+      return el ? el.value.trim().toLowerCase() : '';
+    }
+
+    function matchesSearchTokens(haystack, rawQuery) {
+      const q = String(rawQuery || '').trim().toLowerCase();
+      if (!q) return true;
+      const tokens = q.split(/\s+/).filter(Boolean);
+      const h = String(haystack || '').toLowerCase();
+      return tokens.every(tok => h.includes(tok));
+    }
+
+    function highlightSearchTargetElement(el) {
+      if (!el) return;
+      try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+      el.classList.remove('rc-search-highlight');
+      void el.offsetWidth;
+      el.classList.add('rc-search-highlight');
+      setTimeout(() => el.classList.remove('rc-search-highlight'), 2600);
+    }
+
+    function renderRcPaginationControls(containerEl, totalItems, currentPage, pageSize, onPageChange) {
+      if (!containerEl) {
+        const totalPagesFallback = Math.max(1, Math.ceil(totalItems / pageSize));
+        const safeFallback = Math.max(1, Math.min(currentPage, totalPagesFallback));
+        const sIdx = (safeFallback - 1) * pageSize;
+        return { page: safeFallback, totalPages: totalPagesFallback, startIdx: sIdx, endIdx: Math.min(totalItems, sIdx + pageSize) };
+      }
+
+      if (totalItems <= 0) {
+        containerEl.style.display = 'none';
+        containerEl.innerHTML = '';
+        return { page: 1, totalPages: 1, startIdx: 0, endIdx: 0 };
+      }
+
+      const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+      const safePage = Math.max(1, Math.min(currentPage, totalPages));
+      const startIdx = (safePage - 1) * pageSize;
+      const endIdx = Math.min(totalItems, startIdx + pageSize);
+
+      if (totalPages <= 1) {
+        containerEl.style.display = 'none';
+        containerEl.innerHTML = '';
+        return { page: safePage, totalPages, startIdx, endIdx };
+      }
+
+      containerEl.style.display = 'flex';
+      containerEl.innerHTML = '';
+
+      const summary = document.createElement('div');
+      summary.className = 'rc-pagination-summary';
+      summary.textContent = `Showing ${startIdx + 1}–${endIdx} of ${totalItems}`;
+      containerEl.appendChild(summary);
+
+      const controls = document.createElement('div');
+      controls.className = 'rc-pagination-controls';
+
+      const createBtn = (label, targetPage, disabled, isActive) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rc-page-btn' + (isActive ? ' active' : '');
+        btn.textContent = label;
+        btn.disabled = !!disabled;
+        if (!disabled && !isActive) {
+          btn.addEventListener('click', () => onPageChange(targetPage));
+        }
+        return btn;
+      };
+
+      controls.appendChild(createBtn('Prev', safePage - 1, safePage <= 1, false));
+
+      const pages = [];
+      if (totalPages <= 7) {
+        for (let p = 1; p <= totalPages; p++) pages.push(p);
+      } else {
+        pages.push(1);
+        if (safePage > 3) pages.push('...');
+        const startWin = Math.max(2, safePage - 1);
+        const endWin = Math.min(totalPages - 1, safePage + 1);
+        for (let p = startWin; p <= endWin; p++) pages.push(p);
+        if (safePage < totalPages - 2) pages.push('...');
+        pages.push(totalPages);
+      }
+
+      pages.forEach(item => {
+        if (item === '...') {
+          const dots = document.createElement('span');
+          dots.className = 'rc-page-ellipsis';
+          dots.textContent = '...';
+          controls.appendChild(dots);
+        } else {
+          controls.appendChild(createBtn(String(item), item, false, item === safePage));
+        }
+      });
+
+      controls.appendChild(createBtn('Next', safePage + 1, safePage >= totalPages, false));
+      containerEl.appendChild(controls);
+
+      return { page: safePage, totalPages, startIdx, endIdx };
+    }
+
     function renderMaintenanceUnifiedView() {
       const boxEl = document.getElementById('maintenanceUnifiedBox');
       const gridEl = document.getElementById('maintenanceUnifiedGrid');
@@ -9081,28 +9703,63 @@ try {
       const catLabel = document.getElementById('kanbanCategoryStateLabel');
       if (catLabel) catLabel.textContent = stateLabelText;
 
+      const globalQ = getActiveUniversalSearchQuery();
       const statusList = sortTicketsNewestFirst(window.allTicketsData || []).filter(tk => {
         const norm = normalizeTicketStatus(tk.status);
-        if (activeBoardStatus === 'All') {
-          return norm !== 'Done';
-        }
-        return norm === activeBoardStatus;
+        const statusOk = activeBoardStatus === 'All' ? norm !== 'Done' : norm === activeBoardStatus;
+        if (!statusOk) return false;
+        if (!globalQ) return true;
+        const tkCode = `#MT-${String(tk.id || '').padStart(4, '0')}`;
+        return matchesSearchTokens(`${tkCode} MT-${tk.id} ${tk.tenant_name || ''} ${tk.unit_number || ''} ${tk.title || ''} ${tk.category || ''} ${tk.description || ''} ${tk.status || ''}`, globalQ);
       });
 
-      // Leave zero-data unified box completely empty (no placeholder cards or messages)
-      gridEl.innerHTML = statusList.length > 0
-        ? statusList.map(createMaintenanceCardHtml).join('')
-        : '';
+      if (statusList.length > 0) {
+        gridEl.innerHTML = statusList.map(createMaintenanceCardHtml).join('');
+      } else if (globalQ) {
+        gridEl.innerHTML = `<div class="rc-inline-search-empty" style="grid-column: 1 / -1;">No matching records found.</div>`;
+      } else {
+        gridEl.innerHTML = '';
+      }
 
       boxEl.scrollTop = prevScrollTop;
     }
 
-    function renderCompletedTicketsView() {
+    function resetCompletedTicketsFilters() {
+      const catEl = document.getElementById('completedTicketsCategoryFilter');
+      const searchEl = document.getElementById('completedTicketsSearchInput');
+      if (catEl) catEl.value = 'all';
+      if (searchEl) searchEl.value = '';
+      renderCompletedTicketsView(true);
+    }
+
+    function renderCompletedTicketsView(resetPage = false) {
       const completedTbody = document.getElementById('completedTicketsTableBody');
+      const pagEl = document.getElementById('completedTicketsPagination');
+      const countBadge = document.getElementById('completedTicketsCountBadge');
       if (!completedTbody) return;
 
-      const completed = sortTicketsNewestFirst(window.allTicketsData || []).filter(tk => normalizeTicketStatus(tk.status) === 'Done');
-      if (completed.length === 0) {
+      if (resetPage) ownerPaginationState.completedTickets = 1;
+
+      const allDone = sortTicketsNewestFirst(window.allTicketsData || []).filter(tk => normalizeTicketStatus(tk.status) === 'Done');
+      const selectedCat = (document.getElementById('completedTicketsCategoryFilter')?.value || 'all').toLowerCase().trim();
+      const localQuery = (document.getElementById('completedTicketsSearchInput')?.value || '').trim().toLowerCase();
+      const effectiveQuery = localQuery || getActiveUniversalSearchQuery();
+
+      const filtered = allDone.filter(tk => {
+        const catNorm = String(tk.category || 'general').trim().toLowerCase();
+        if (selectedCat !== 'all' && catNorm !== selectedCat) return false;
+        if (!effectiveQuery) return true;
+        const tkCode = `#MT-${String(tk.id || '').padStart(4, '0')}`;
+        const dateStr = tk.created_at
+          ? new Date(String(tk.created_at).replace(' ', 'T')).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+          : '';
+        const hay = `${tkCode} MT-${tk.id} ${tk.id} ${tk.tenant_name || ''} ${tk.unit_number || ''} ${tk.title || ''} ${tk.description || ''} ${tk.category || ''} ${tk.priority || ''} ${dateStr} ${tk.created_at || ''}`;
+        return matchesSearchTokens(hay, effectiveQuery);
+      });
+
+      if (allDone.length === 0) {
+        if (countBadge) countBadge.textContent = 'Showing 0 Records';
+        renderRcPaginationControls(pagEl, 0, 1, getResponsivePageSize(), () => {});
         completedTbody.innerHTML = `
           <tr id="emptyCompletedTicketsRow">
             <td colspan="7" style="text-align: center; padding: 42px 14px; color: var(--text-muted); font-size: 14px;">
@@ -9115,7 +9772,41 @@ try {
         return;
       }
 
-      completedTbody.innerHTML = completed.map(tk => {
+      if (filtered.length === 0) {
+        if (countBadge) countBadge.textContent = `Showing 0 of ${allDone.length} Records`;
+        renderRcPaginationControls(pagEl, 0, 1, getResponsivePageSize(), () => {});
+        completedTbody.innerHTML = `
+          <tr id="emptyCompletedTicketsRow">
+            <td colspan="7" style="text-align: center; padding: 36px 14px; color: var(--text-muted); font-size: 13.5px;">
+              <strong>No matching records found.</strong>
+              <div style="margin-top: 6px;">
+                <a href="javascript:void(0)" onclick="resetCompletedTicketsFilters()" style="color: #8C6D43; font-weight: 700; text-decoration: underline;">Reset search &amp; filters</a>
+              </div>
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      const pageSize = getResponsivePageSize();
+      const pagInfo = renderRcPaginationControls(
+        pagEl,
+        filtered.length,
+        ownerPaginationState.completedTickets,
+        pageSize,
+        (nextPage) => {
+          ownerPaginationState.completedTickets = nextPage;
+          renderCompletedTicketsView(false);
+        }
+      );
+      ownerPaginationState.completedTickets = pagInfo.page;
+      const pageItems = filtered.slice(pagInfo.startIdx, pagInfo.endIdx);
+
+      if (countBadge) {
+        countBadge.textContent = `Showing ${pagInfo.startIdx + 1}–${pagInfo.endIdx} of ${filtered.length} Records`;
+      }
+
+      completedTbody.innerHTML = pageItems.map(tk => {
         const unitStr = tk.unit_number || ('Unit ' + (tk.unit_id || ''));
         const prioLower = String(tk.priority || 'medium').toLowerCase();
         const prioLabel = prioLower.charAt(0).toUpperCase() + prioLower.slice(1);
@@ -9781,6 +10472,9 @@ try {
             ? result.ticket.resolution_notes
             : (reply !== '' ? reply : null);
           moveTicketRowInDOM(id, status, savedNotes);
+          if (typeof loadDashboardAnalytics === 'function') {
+            loadDashboardAnalytics();
+          }
 
           // Close modal
           closeTicketDetailsModal();
@@ -9845,6 +10539,10 @@ try {
       const pendingPane = document.getElementById('panePendingReports');
       const reviewedPane = document.getElementById('paneReviewedReports');
       const stateLabel = document.getElementById('reportsFolderStateLabel');
+      const countPill = document.getElementById('reviewedReportsToolbarCount');
+      const searchWrap = document.getElementById('reviewedReportsSearchWrap');
+      const statusWrap = document.getElementById('reviewedReportsStatusWrap');
+      const resetBtn = document.getElementById('reviewedReportsResetBtn');
 
       const isReviewed = currentReportFolderTab === 'reviewed';
       if (pendingBtn) {
@@ -9858,8 +10556,12 @@ try {
       if (pendingPane) pendingPane.style.display = isReviewed ? 'none' : 'block';
       if (reviewedPane) reviewedPane.style.display = isReviewed ? 'block' : 'none';
       if (stateLabel) {
-        stateLabel.textContent = isReviewed ? 'Reviewed Tenant Requests' : 'Pending Tenant Requests';
+        stateLabel.textContent = isReviewed ? 'Reviewed Reports' : 'Pending Tenant Reports';
       }
+      if (countPill) countPill.style.display = isReviewed ? 'inline-flex' : 'none';
+      if (searchWrap) searchWrap.style.display = isReviewed ? 'block' : 'none';
+      if (statusWrap) statusWrap.style.display = isReviewed ? 'inline-flex' : 'none';
+      if (resetBtn) resetBtn.style.display = isReviewed ? 'inline-flex' : 'none';
     }
 
     function updateReportCounters() {
@@ -10020,27 +10722,104 @@ try {
       }).join('');
     }
 
-    function renderReportsFolderViews() {
+    function resetReviewedReportsFilters() {
+      const catEl = document.getElementById('reportsCategoryFilter');
+      const statusEl = document.getElementById('reviewedReportsStatusFilter');
+      const searchEl = document.getElementById('reviewedReportsSearchInput');
+      if (catEl) catEl.value = 'ALL';
+      if (statusEl) statusEl.value = 'all';
+      if (searchEl) searchEl.value = '';
+      renderReportsFolderViews(true);
+    }
+
+    function renderReportsFolderViews(resetReviewedPage = false) {
+      if (resetReviewedPage) ownerPaginationState.reviewedReports = 1;
+
       const all = Array.isArray(window.allReportsData) ? window.allReportsData : [];
       const filterEl = document.getElementById('reportsCategoryFilter');
       const catFilter = filterEl ? filterEl.value : 'ALL';
+      const revStatusFilter = (document.getElementById('reviewedReportsStatusFilter')?.value || 'all').toLowerCase().trim();
+      const revLocalQuery = (document.getElementById('reviewedReportsSearchInput')?.value || '').trim().toLowerCase();
+      const globalQ = getActiveUniversalSearchQuery();
+      const revQuery = revLocalQuery || globalQ;
 
       const matchesCat = (r) => catFilter === 'ALL' || String(r.category || '') === catFilter;
-      const pendingList = all.filter(r => (r.status || 'Pending') === 'Pending' && matchesCat(r));
-      const reviewedList = all.filter(r => (r.status || 'Pending') !== 'Pending' && matchesCat(r));
+      const matchesRepQuery = (r, q) => {
+        if (!q) return true;
+        const repCode = `#GR-${String(r.id || '').padStart(4, '0')}`;
+        const dateStr = r.created_at
+          ? new Date(String(r.created_at).replace(' ', 'T')).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+          : '';
+        return matchesSearchTokens(`${repCode} GR-${r.id} ${r.id} ${r.tenant_name || ''} ${r.unit_number || ''} ${r.category || ''} ${r.subject || ''} ${r.details || ''} ${r.status || ''} ${dateStr}`, q);
+      };
+
+      const pendingList = all.filter(r => (r.status || 'Pending') === 'Pending' && matchesCat(r) && matchesRepQuery(r, globalQ));
+      const allReviewedInCat = all.filter(r => (r.status || 'Pending') !== 'Pending' && matchesCat(r));
+      const reviewedFiltered = allReviewedInCat.filter(r => {
+        const stLower = String(r.status || '').trim().toLowerCase();
+        if (revStatusFilter !== 'all' && stLower !== revStatusFilter) return false;
+        return matchesRepQuery(r, revQuery);
+      });
 
       renderReportsCardGrid(
         document.getElementById('reportsPendingGrid'),
         pendingList,
-        'No pending tenant requests',
-        catFilter === 'ALL' ? 'New tenant requests will appear here for review.' : `No pending requests under "${catFilter}".`
+        globalQ ? 'No matching records found.' : 'No pending tenant reports',
+        globalQ ? `No pending reports match "${globalQ}".` : (catFilter === 'ALL' ? 'New tenant reports will appear here for review.' : `No pending reports under "${catFilter}".`)
       );
-      renderReviewedReportsTable(
-        document.getElementById('reviewedReportsTableBody'),
-        reviewedList,
-        'No reviewed tenant requests yet',
-        catFilter === 'ALL' ? 'Approved and rejected requests appear here.' : `No reviewed requests under "${catFilter}".`
-      );
+
+      const revTbody = document.getElementById('reviewedReportsTableBody');
+      const revPagEl = document.getElementById('reviewedReportsPagination');
+      const revCountBadge = document.getElementById('reviewedReportsToolbarCount');
+      const pageSize = getResponsivePageSize();
+
+      if (allReviewedInCat.length === 0) {
+        if (revCountBadge) revCountBadge.textContent = 'Showing 0 Records';
+        renderRcPaginationControls(revPagEl, 0, 1, pageSize, () => {});
+        renderReviewedReportsTable(
+          revTbody,
+          [],
+          'No reviewed tenant reports yet',
+          catFilter === 'ALL' ? 'Approved and rejected reports appear here.' : `No reviewed reports under "${catFilter}".`
+        );
+      } else if (reviewedFiltered.length === 0) {
+        if (revCountBadge) revCountBadge.textContent = `Showing 0 of ${allReviewedInCat.length} Records`;
+        renderRcPaginationControls(revPagEl, 0, 1, pageSize, () => {});
+        if (revTbody) {
+          revTbody.innerHTML = `
+            <tr id="emptyReviewedReportsRow">
+              <td colspan="6" style="text-align: center; padding: 36px 14px; color: var(--text-muted); font-size: 13.5px;">
+                <strong>No matching records found.</strong>
+                <div style="margin-top: 6px;">
+                  <a href="javascript:void(0)" onclick="resetReviewedReportsFilters()" style="color: #8C6D43; font-weight: 700; text-decoration: underline;">Reset search &amp; filters</a>
+                </div>
+              </td>
+            </tr>
+          `;
+        }
+      } else {
+        const pagInfo = renderRcPaginationControls(
+          revPagEl,
+          reviewedFiltered.length,
+          ownerPaginationState.reviewedReports,
+          pageSize,
+          (nextPage) => {
+            ownerPaginationState.reviewedReports = nextPage;
+            renderReportsFolderViews(false);
+          }
+        );
+        ownerPaginationState.reviewedReports = pagInfo.page;
+        if (revCountBadge) {
+          revCountBadge.textContent = `Showing ${pagInfo.startIdx + 1}–${pagInfo.endIdx} of ${reviewedFiltered.length} Records`;
+        }
+        renderReviewedReportsTable(
+          revTbody,
+          reviewedFiltered.slice(pagInfo.startIdx, pagInfo.endIdx),
+          'No reviewed tenant reports yet',
+          'Approved and rejected reports appear here.'
+        );
+      }
+
       updateReportCounters();
     }
 
@@ -10053,7 +10832,7 @@ try {
           renderReportsFolderViews();
         }
       } catch (err) {
-        if (!silent) showToast('Failed to fetch tenant requests', 'error');
+        if (!silent) showToast('Failed to fetch tenant reports', 'error');
       }
     }
 
@@ -10448,6 +11227,9 @@ try {
           }
           renderReportsFolderViews();
           closeReportDetailsModal();
+          if (typeof loadDashboardAnalytics === 'function') {
+            loadDashboardAnalytics();
+          }
         } else {
           showToast(result.message || 'Failed to update report status', 'error');
         }
@@ -10617,43 +11399,79 @@ try {
       if (historyPane) historyPane.style.display = isHistory ? 'block' : 'none';
     }
 
-    // Filter payments ledger table by Status, Month, Year, and Search
-    function applyPaymentFilters() {
-      const selectedStatus = document.getElementById('paymentFilterStatus')?.value || 'all';
+    // Filter payments ledger table by Status, Month, Year, Search & Responsive Pagination
+    function applyPaymentFilters(resetPage = false) {
+      if (resetPage) ownerPaginationState.paymentHistory = 1;
+
+      const selectedStatus = (document.getElementById('paymentFilterStatus')?.value || 'all').toLowerCase();
       const selectedMonth = document.getElementById('paymentFilterMonth')?.value || 'all';
       const selectedYear = document.getElementById('paymentFilterYear')?.value || 'all';
-      const searchQuery = (document.getElementById('paymentHistorySearchInput')?.value || '').trim().toLowerCase();
-      const rows = document.querySelectorAll('.payment-record-row');
-      let visibleCount = 0;
+      const localQuery = (document.getElementById('paymentHistorySearchInput')?.value || '').trim().toLowerCase();
+      const globalQ = getActiveUniversalSearchQuery();
+      const searchQuery = localQuery || globalQ;
+
+      // Also filter active Payments Waiting for Approval rows if universal search is typed
+      const pendingRows = document.querySelectorAll('#pendingVerificationTableBody tr.pending-verification-row');
+      pendingRows.forEach(pRow => {
+        if (!globalQ) {
+          pRow.style.display = '';
+        } else {
+          const textHay = pRow.textContent || '';
+          pRow.style.display = matchesSearchTokens(textHay, globalQ) ? '' : 'none';
+        }
+      });
+
+      const rows = Array.from(document.querySelectorAll('.payment-record-row'));
+      const matchedRows = [];
 
       rows.forEach(row => {
         const rowStatus = (row.getAttribute('data-status') || '').toLowerCase();
         const rowMonth = row.getAttribute('data-month') || '';
         const rowYear = row.getAttribute('data-year') || '';
-        const rowTenant = (row.getAttribute('data-tenant-name') || '').toLowerCase();
-        const rowUnit = (row.getAttribute('data-unit') || '').toLowerCase();
+        const rowSearch = (row.getAttribute('data-search') || `${row.getAttribute('data-tenant-name') || ''} ${row.getAttribute('data-unit') || ''} ${row.textContent || ''}`).toLowerCase();
 
-        const statusMatch = (selectedStatus === 'all') || (rowStatus === selectedStatus.toLowerCase());
+        const statusMatch = (selectedStatus === 'all')
+          || (selectedStatus === 'approved' ? ['approved', 'verified', 'paid'].includes(rowStatus) : rowStatus === selectedStatus);
         const monthMatch = (selectedMonth === 'all') || (rowMonth === selectedMonth);
         const yearMatch = (selectedYear === 'all') || (rowYear === selectedYear);
-        const searchMatch = !searchQuery || rowTenant.includes(searchQuery) || rowUnit.includes(searchQuery);
+        const searchMatch = !searchQuery || matchesSearchTokens(rowSearch, searchQuery);
 
         if (statusMatch && monthMatch && yearMatch && searchMatch) {
-          row.style.display = '';
-          visibleCount++;
+          matchedRows.push(row);
         } else {
           row.style.display = 'none';
         }
       });
 
+      const pagEl = document.getElementById('paymentHistoryPagination');
+      const pageSize = getResponsivePageSize();
+      const pagInfo = renderRcPaginationControls(
+        pagEl,
+        matchedRows.length,
+        ownerPaginationState.paymentHistory,
+        pageSize,
+        (nextPage) => {
+          ownerPaginationState.paymentHistory = nextPage;
+          applyPaymentFilters(false);
+        }
+      );
+      ownerPaginationState.paymentHistory = pagInfo.page;
+
+      matchedRows.forEach((row, idx) => {
+        const inPage = idx >= pagInfo.startIdx && idx < pagInfo.endIdx;
+        row.style.display = inPage ? '' : 'none';
+      });
+
       const emptyRow = document.getElementById('paymentNoFilterResultsRow');
       if (emptyRow) {
-        emptyRow.style.display = (visibleCount === 0 && rows.length > 0) ? '' : 'none';
+        emptyRow.style.display = (matchedRows.length === 0 && rows.length > 0) ? '' : 'none';
       }
 
       const badge = document.getElementById('paymentFilterCountBadge');
       if (badge) {
-        badge.textContent = `Showing ${visibleCount} of ${rows.length} Records`;
+        badge.textContent = matchedRows.length > 0
+          ? `Showing ${pagInfo.startIdx + 1}–${pagInfo.endIdx} of ${matchedRows.length} Records`
+          : `Showing 0 of ${rows.length} Records`;
       }
     }
 
@@ -10667,7 +11485,7 @@ try {
       if (monthSelect) monthSelect.value = 'all';
       if (yearSelect) yearSelect.value = 'all';
       if (searchInput) searchInput.value = '';
-      applyPaymentFilters();
+      applyPaymentFilters(true);
     }
 
     // Open Comprehensive Payment Details & Verification Modal (Sections A, B, C)
@@ -10716,9 +11534,11 @@ try {
       const amtDue = p.amount_due !== null ? parseFloat(p.amount_due) : null;
       const amtPaid = parseFloat(p.amount_paid || 0);
 
-      document.getElementById('pdAmountDue').textContent = (amtDue !== null && amtDue > 0)
-        ? '₱' + amtDue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-        : 'Not yet configured';
+      document.getElementById('pdAmountDue').textContent = (String(p.payment_type || '').toLowerCase() === 'advance payment')
+        ? '₱0.00 (Advance Credit)'
+        : ((amtDue !== null && amtDue > 0)
+          ? '₱' + amtDue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+          : 'Not yet configured');
 
       document.getElementById('pdAmountPaid').textContent = '₱' + amtPaid.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -11007,6 +11827,9 @@ try {
         if (res.ok && result.status === 'success') {
           showToast(result.message);
           closePaymentDetailsModal();
+          if (typeof loadDashboardAnalytics === 'function') {
+            loadDashboardAnalytics();
+          }
           setTimeout(() => {
             window.location.href = 'admin_dashboard.php?section=sectionPayments';
           }, 900);
@@ -11157,6 +11980,9 @@ try {
         if (res.ok && result.status === 'success') {
           showToast(result.message);
           closeConfigureRentModal();
+          if (typeof loadDashboardAnalytics === 'function') {
+            loadDashboardAnalytics();
+          }
           setTimeout(() => {
             window.location.href = 'admin_dashboard.php?section=sectionPayments';
           }, 1000);
@@ -11199,12 +12025,58 @@ try {
         .catch(() => {});
     }
 
+    function applyGlobalSearchToActiveSection(rawQuery) {
+      const q = String(rawQuery || '').trim().toLowerCase();
+      const activeSec = document.querySelector('.app-view-section.active-section');
+      const secId = activeSec ? activeSec.id : '';
+
+      // 1. Dashboard: filter Unit Collection & Watchlist rows
+      if (!secId || secId === 'sectionAnalytics') {
+        const unitRows = document.querySelectorAll('#baUnitOverviewTableBody tr');
+        unitRows.forEach(tr => {
+          if (!q) {
+            tr.style.display = '';
+          } else {
+            tr.style.display = matchesSearchTokens(tr.textContent || '', q) ? '' : 'none';
+          }
+        });
+      }
+
+      // 2. Tenant Directory: filter Unit cards & Archived table rows
+      if (!secId || secId === 'sectionDirectory') {
+        const unitCards = document.querySelectorAll('#directoryUnitsGrid .unit-dir-card');
+        unitCards.forEach(card => {
+          card.style.display = (!q || matchesSearchTokens(card.textContent || '', q)) ? '' : 'none';
+        });
+        if (typeof applyArchivedFilters === 'function') {
+          applyArchivedFilters(true);
+        }
+      }
+
+      // 3. Maintenance & Completed Fixes
+      if (!secId || secId === 'sectionTickets') {
+        if (typeof renderMaintenanceUnifiedView === 'function') renderMaintenanceUnifiedView();
+        if (typeof renderCompletedTicketsView === 'function') renderCompletedTicketsView(true);
+      }
+
+      // 4. Tenant Requests & Reviewed Requests
+      if (!secId || secId === 'sectionReports') {
+        if (typeof renderReportsFolderViews === 'function') renderReportsFolderViews(true);
+      }
+
+      // 5. Payment Verification & Payment History
+      if (!secId || secId === 'sectionPayments') {
+        if (typeof applyPaymentFilters === 'function') applyPaymentFilters(true);
+      }
+    }
+
     function clearGlobalOwnerSearch() {
       const input = document.getElementById('ownerGlobalSearchInput');
       const clearBtn = document.getElementById('ownerGlobalSearchClear');
       if (input) input.value = '';
       if (clearBtn) clearBtn.classList.remove('visible');
       closeGlobalSearchDropdown();
+      applyGlobalSearchToActiveSection('');
     }
 
     function selectGlobalSearchResult(idx) {
@@ -11215,10 +12087,15 @@ try {
       if (item.kind === 'section') {
         switchSection(item.sectionId, document.getElementById(item.navId));
       } else if (item.kind === 'archived_section') {
-        switchSection('sectionArchivedTenants');
+        switchSection('sectionDirectory', document.getElementById('navTenantDirectory'));
+        switchDirectoryTab('archived');
       } else if (item.kind === 'unit') {
         switchSection('sectionDirectory', document.getElementById('navTenantDirectory'));
         switchDirectoryTab('active');
+        setTimeout(() => {
+          const card = document.querySelector(`#directoryUnitsGrid [data-unit-id="${item.payload.id}"]`) || document.querySelector('#directoryUnitsGrid .unit-dir-card');
+          if (card) highlightSearchTargetElement(card);
+        }, 80);
         openUnitFolder(item.payload.id);
       } else if (item.kind === 'tenant') {
         switchSection('sectionDirectory', document.getElementById('navTenantDirectory'));
@@ -11230,16 +12107,34 @@ try {
         openArchivedTenantDetails(item.payload.id);
       } else if (item.kind === 'ticket') {
         switchSection('sectionTickets', document.getElementById('navMaintenanceTickets'));
+        const stNorm = typeof normalizeTicketStatus === 'function' ? normalizeTicketStatus(item.payload.status) : String(item.payload.status || '');
+        if (typeof switchTicketTab === 'function') {
+          switchTicketTab(stNorm === 'Done' ? 'completed' : 'active');
+        }
+        setTimeout(() => {
+          const row = document.getElementById(`ticket-row-${item.payload.id}`) || document.querySelector(`[data-ticket-id="${item.payload.id}"]`);
+          if (row) highlightSearchTargetElement(row);
+        }, 90);
         openTicketDetailsModal(item.payload);
       } else if (item.kind === 'report') {
         switchSection('sectionReports', document.getElementById('navTenantReports'));
-        switchReportTab((item.payload.status || 'Pending') === 'Pending' ? 'pending' : 'reviewed');
+        const isPendingRep = String(item.payload.status || 'Pending').toLowerCase() === 'pending';
+        switchReportTab(isPendingRep ? 'pending' : 'reviewed');
+        setTimeout(() => {
+          const row = document.querySelector(`[data-report-id="${item.payload.id}"]`);
+          if (row) highlightSearchTargetElement(row);
+        }, 90);
         openReportDetailsModal(item.payload);
       } else if (item.kind === 'payment') {
         switchSection('sectionPayments', document.getElementById('navPaymentVerification'));
         const pStatus = ((item.payload && item.payload.status) || '').toLowerCase();
         if (pStatus !== 'pending' && typeof switchPaymentTab === 'function') {
           switchPaymentTab('history');
+          resetPaymentFilters();
+          setTimeout(() => {
+            const pRow = document.getElementById(`payment-row-${item.payload.id}`);
+            if (pRow) highlightSearchTargetElement(pRow);
+          }, 90);
         } else if (typeof switchPaymentTab === 'function') {
           switchPaymentTab('pending');
         }
@@ -11256,6 +12151,9 @@ try {
       if (clearBtn) {
         clearBtn.classList.toggle('visible', q.length > 0);
       }
+
+      applyGlobalSearchToActiveSection(rawQuery);
+
       if (!q) {
         activeGlobalSearchResults = [];
         dd.innerHTML = '';
@@ -11269,31 +12167,22 @@ try {
         return tokens.every(tok => h.includes(tok));
       }
 
-      const matches = [];
-
-      const quickSections = [
-        { title: 'Owner Dashboard & Revenue Analytics', sub: 'KPI cards, overview panel, revenue & repair charts', tag: 'Dashboard', kind: 'section', sectionId: 'sectionAnalytics', navId: 'navLandlordDashboard', keys: 'dashboard analytics overview revenue rent collected rate' },
-        { title: 'Tenant Directory & Units', sub: 'Manage units and active residents', tag: 'Directory', kind: 'section', sectionId: 'sectionDirectory', navId: 'navTenantDirectory', keys: 'tenants directory units apartments residents' },
-        { title: 'Archived Tenant Accounts', sub: 'Moved-out and archived resident records', tag: 'Archive', kind: 'archived_section', keys: 'archived tenants moved out history deleted' },
-        { title: 'Maintenance Tickets', sub: 'Active and completed repair requests', tag: 'Repairs', kind: 'section', sectionId: 'sectionTickets', navId: 'navMaintenanceTickets', keys: 'maintenance tickets repairs issues' },
-        { title: 'Tenant Requests', sub: 'Occupants, pets, modifications & general requests', tag: 'Requests', kind: 'section', sectionId: 'sectionReports', navId: 'navTenantReports', keys: 'requests reports general occupant pet customization modification inquiry' },
-        { title: 'Payment Verification & Ledger', sub: 'Verify payment proofs, receipts, and rent schedules', tag: 'Payments', kind: 'section', sectionId: 'sectionPayments', navId: 'navPaymentVerification', keys: 'payments receipts verification ledger billing rent' },
-        { title: 'Account Settings & Password', sub: 'Manage owner profile and login security', tag: 'Settings', kind: 'section', sectionId: 'sectionProfile', navId: null, keys: 'settings profile password account security' }
+      const grouped = [
+        { group: 'Units', items: [] },
+        { group: 'Tenants', items: [] },
+        { group: 'Archived Tenants', items: [] },
+        { group: 'Maintenance Tickets', items: [] },
+        { group: 'Tenant Reports', items: [] },
+        { group: 'Payments', items: [] },
+        { group: 'Sections', items: [] }
       ];
-
-      quickSections.forEach(s => {
-        const hay = `${s.title} ${s.sub} ${s.keys}`.toLowerCase();
-        if (matchesTokens(hay)) {
-          matches.push(s);
-        }
-      });
 
       (OWNER_SEARCH_UNITS || []).forEach(u => {
         const unitName = String(u.unit_number || '');
         const rentStr = u.monthly_rent ? `₱${Number(u.monthly_rent).toLocaleString()}/mo` : '';
         const hay = `${unitName} unit ${unitName} floor ${u.floor_level || ''} ${rentStr}`.toLowerCase();
         if (matchesTokens(hay)) {
-          matches.push({
+          grouped[0].items.push({
             title: unitName.toLowerCase().startsWith('unit') ? unitName : `Unit ${unitName}`,
             sub: `${rentStr} • Floor ${u.floor_level || '-'}`,
             tag: 'Unit',
@@ -11306,7 +12195,7 @@ try {
       (OWNER_SEARCH_TENANTS || []).forEach(t => {
         const hay = `${t.name || ''} ${t.username || ''} ${t.email || ''} ${t.phone || ''} ${t.unit_number || ''}`.toLowerCase();
         if (matchesTokens(hay)) {
-          matches.push({
+          grouped[1].items.push({
             title: t.name || 'Tenant',
             sub: `${t.unit_number || 'Unit'} • @${t.username || ''} • ${t.email || ''}`,
             tag: 'Tenant',
@@ -11319,7 +12208,7 @@ try {
       (cachedArchivedTenants || []).forEach(a => {
         const hay = `${a.name || ''} ${a.username || ''} ${a.email || ''} ${a.phone || ''} ${a.archived_unit_number || ''}`.toLowerCase();
         if (matchesTokens(hay)) {
-          matches.push({
+          grouped[2].items.push({
             title: a.name || 'Archived Tenant',
             sub: `${a.archived_unit_number || 'Archived'} • ${a.email || ''}`,
             tag: 'Archived',
@@ -11334,7 +12223,7 @@ try {
         const rawCode = `MT-${tk.id} ${tk.id}`;
         const hay = `${tkCode} ${rawCode} ${tk.title || ''} ${tk.category || ''} ${tk.description || ''} ${tk.tenant_name || ''} ${tk.unit_number || ''} ${tk.status || ''}`.toLowerCase();
         if (matchesTokens(hay)) {
-          matches.push({
+          grouped[3].items.push({
             title: `${tkCode} — ${tk.title || 'Maintenance Request'}`,
             sub: `${tk.unit_number || ''} • ${tk.tenant_name || ''} • ${tk.status || ''}`,
             tag: 'Ticket',
@@ -11349,7 +12238,7 @@ try {
         const rawCode = `GR-${rep.id} ${rep.id}`;
         const hay = `${repCode} ${rawCode} ${rep.subject || ''} ${rep.category || ''} ${rep.details || ''} ${rep.tenant_name || ''} ${rep.unit_number || ''} ${rep.status || ''}`.toLowerCase();
         if (matchesTokens(hay)) {
-          matches.push({
+          grouped[4].items.push({
             title: `${repCode} — ${rep.subject || 'General Report'}`,
             sub: `${rep.unit_number || ''} • ${rep.category || ''} • ${rep.status || 'Pending'}`,
             tag: 'Report',
@@ -11360,11 +12249,12 @@ try {
       });
 
       (OWNER_SEARCH_PAYMENTS || []).forEach(pm => {
+        const payCode = `#PAY-${String(pm.id || '').padStart(4, '0')}`;
         const amt = Number(pm.amount_due || pm.amount_paid || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        const hay = `${pm.tenant_name || ''} ${pm.unit_number || ''} ${pm.reference_number || ''} ${pm.payment_type || ''} ${pm.status || ''} ${pm.billing_cycle || ''} ₱${amt}`.toLowerCase();
+        const hay = `${payCode} PAY-${pm.id} ${pm.tenant_name || ''} ${pm.unit_number || ''} ${pm.reference_number || ''} ${pm.payment_method || ''} ${pm.payment_type || ''} ${pm.status || ''} ${pm.billing_cycle || ''} ₱${amt}`.toLowerCase();
         if (matchesTokens(hay)) {
-          matches.push({
-            title: `${pm.tenant_name || 'Resident'} — ₱${amt}`,
+          grouped[5].items.push({
+            title: `${payCode} · ${pm.tenant_name || 'Resident'} — ₱${amt}`,
             sub: `${pm.unit_number || ''} • ${pm.billing_cycle || 'Cycle'} • ${String(pm.status || '').toUpperCase()}${pm.reference_number ? ' • Ref: ' + pm.reference_number : ''}`,
             tag: 'Payment',
             kind: 'payment',
@@ -11373,52 +12263,103 @@ try {
         }
       });
 
-      activeGlobalSearchResults = matches.slice(0, 12);
+      const quickSections = [
+        { title: 'Owner Dashboard & Business Analytics', sub: 'KPI cards, analytics charts & unit summary', tag: 'Dashboard', kind: 'section', sectionId: 'sectionAnalytics', navId: 'navLandlordDashboard', keys: 'dashboard analytics overview revenue rent collected rate' },
+        { title: 'Tenant Directory & Units', sub: 'Manage units and active residents', tag: 'Directory', kind: 'section', sectionId: 'sectionDirectory', navId: 'navTenantDirectory', keys: 'tenants directory units apartments residents' },
+        { title: 'Archived Tenant Accounts', sub: 'Moved-out and archived resident records', tag: 'Archive', kind: 'archived_section', keys: 'archived tenants moved out history deleted' },
+        { title: 'Maintenance & Completed Fixes', sub: 'Active fixes needed and completed maintenance history', tag: 'Repairs', kind: 'section', sectionId: 'sectionTickets', navId: 'navMaintenanceTickets', keys: 'maintenance tickets repairs completed fixes issues' },
+        { title: 'Tenant Reports & Reviewed History', sub: 'Occupants, pets, modifications & reviewed reports', tag: 'Reports', kind: 'section', sectionId: 'sectionReports', navId: 'navTenantReports', keys: 'requests reports reviewed general occupant pet customization modification inquiry' },
+        { title: 'Payment Verification & Payment History', sub: 'Verify payment proofs and view payment history', tag: 'Payments', kind: 'section', sectionId: 'sectionPayments', navId: 'navPaymentVerification', keys: 'payments receipts verification history ledger billing rent' },
+        { title: 'Account Settings & Password', sub: 'Manage owner profile and login security', tag: 'Settings', kind: 'section', sectionId: 'sectionProfile', navId: null, keys: 'settings profile password account security' }
+      ];
+      quickSections.forEach(s => {
+        const hay = `${s.title} ${s.sub} ${s.keys}`.toLowerCase();
+        if (matchesTokens(hay)) grouped[6].items.push(s);
+      });
+
+      const flatOrdered = [];
+      let htmlParts = [];
+      grouped.forEach(g => {
+        if (!g.items.length || flatOrdered.length >= 16) return;
+        const take = g.items.slice(0, Math.min(4, 16 - flatOrdered.length));
+        htmlParts.push(`<div class="global-search-group-label">${escapeHtml(g.group)}</div>`);
+        take.forEach(m => {
+          const idx = flatOrdered.length;
+          flatOrdered.push(m);
+          htmlParts.push(`
+            <button type="button" class="global-search-item" role="option" onclick="selectGlobalSearchResult(${idx})">
+              <div class="global-search-meta">
+                <span class="global-search-title">${escapeHtml(m.title)}</span>
+                <span class="global-search-sub">${escapeHtml(m.sub)}</span>
+              </div>
+              <span class="global-search-tag">${escapeHtml(m.tag)}</span>
+            </button>
+          `);
+        });
+      });
+
+      activeGlobalSearchResults = flatOrdered;
       if (activeGlobalSearchResults.length === 0) {
         dd.innerHTML = `<div style="padding: 16px 14px; text-align: center; font-size: 13px; color: var(--tr-text-muted);">No matching tenants, units, tickets, or payments for "<strong>${escapeHtml(rawQuery)}</strong>".</div>`;
       } else {
-        dd.innerHTML = activeGlobalSearchResults.map((m, idx) => `
-          <button type="button" class="global-search-item" role="option" onclick="selectGlobalSearchResult(${idx})">
-            <div class="global-search-meta">
-              <span class="global-search-title">${escapeHtml(m.title)}</span>
-              <span class="global-search-sub">${escapeHtml(m.sub)}</span>
-            </div>
-            <span class="global-search-tag">${escapeHtml(m.tag)}</span>
-          </button>
-        `).join('');
+        dd.innerHTML = htmlParts.join('');
       }
       dd.classList.add('open');
     }
 
+    let _rcLastOwnerPageSize = getResponsivePageSize();
+    let _rcOwnerResizeBound = false;
+
     function initGlobalOwnerSearch() {
       const input = document.getElementById('ownerGlobalSearchInput');
-      if (!input) return;
+      if (input && input.dataset.searchBound !== '1') {
+        input.dataset.searchBound = '1';
+        input.addEventListener('focus', () => {
+          preloadArchivedForGlobalSearch();
+          if (input.value.trim().length > 0) {
+            renderGlobalOwnerSearchResults(input.value);
+          }
+        });
 
-      input.addEventListener('focus', () => {
-        preloadArchivedForGlobalSearch();
-        if (input.value.trim().length > 0) {
+        input.addEventListener('input', () => {
           renderGlobalOwnerSearchResults(input.value);
-        }
-      });
+        });
 
-      input.addEventListener('input', () => {
-        renderGlobalOwnerSearchResults(input.value);
-      });
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            clearGlobalOwnerSearch();
+            input.blur();
+          } else if (e.key === 'Enter' && activeGlobalSearchResults.length > 0) {
+            e.preventDefault();
+            selectGlobalSearchResult(0);
+          }
+        });
+      }
 
-      input.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') {
-          clearGlobalOwnerSearch();
-          input.blur();
-        } else if (e.key === 'Enter' && activeGlobalSearchResults.length > 0) {
-          e.preventDefault();
-          selectGlobalSearchResult(0);
-        }
-      });
+      if (!_rcOwnerResizeBound) {
+        _rcOwnerResizeBound = true;
+        const onViewportChange = () => {
+          const nextSize = getResponsivePageSize();
+          if (nextSize !== _rcLastOwnerPageSize) {
+            _rcLastOwnerPageSize = nextSize;
+            if (typeof renderCompletedTicketsView === 'function') renderCompletedTicketsView(false);
+            if (typeof renderReportsFolderViews === 'function') renderReportsFolderViews(false);
+            if (typeof applyPaymentFilters === 'function') applyPaymentFilters(false);
+            if (typeof applyArchivedFilters === 'function') applyArchivedFilters(false);
+          }
+        };
+        window.addEventListener('resize', onViewportChange);
+        window.addEventListener('orientationchange', onViewportChange);
+      }
     }
 
     // Initialize immediately if DOM is ready
     if (document.readyState === 'complete' || document.readyState === 'interactive') {
       initGlobalOwnerSearch();
+      if (typeof renderCompletedTicketsView === 'function') renderCompletedTicketsView(true);
+      if (typeof renderReportsFolderViews === 'function') renderReportsFolderViews(true);
+      if (typeof applyPaymentFilters === 'function') applyPaymentFilters(true);
+      if (typeof applyArchivedFilters === 'function') applyArchivedFilters(true);
     }
 
     let baPaymentMethodChartInstance = null;
@@ -11433,7 +12374,7 @@ try {
         if (!cfg || !cfg.display) return;
         const meta = chart.getDatasetMeta(0);
         if (!meta || !meta.data) return;
-        const formatter = typeof cfg.formatter === 'function' ? cfg.formatter : (v => String(v));
+        const formatMode = cfg.formatMode || 'number';
         const { ctx, data } = chart;
         const isHorizontal = chart.options?.indexAxis === 'y';
         ctx.save();
@@ -11442,7 +12383,16 @@ try {
         meta.data.forEach((bar, i) => {
           if (!bar || !Number.isFinite(bar.x) || !Number.isFinite(bar.y)) return;
           const rawVal = Number(data.datasets[0]?.data?.[i] ?? 0);
-          const text = formatter(rawVal, i);
+          let text = '';
+          if (formatMode === 'currency') {
+            text = formatPhpOwnerDash(rawVal);
+          } else if (formatMode === 'currencyNonZero') {
+            text = rawVal > 0 ? formatPhpOwnerDash(rawVal) : '';
+          } else if (formatMode === 'intNonZero') {
+            text = rawVal > 0 ? String(Math.round(rawVal)) : '';
+          } else {
+            text = String(rawVal);
+          }
           if (!text) return;
           if (isHorizontal) {
             ctx.textAlign = 'left';
@@ -11575,11 +12525,7 @@ try {
               cutout: '70%',
               radius: '96%',
               layout: { padding: 4 },
-              animation: {
-                animateRotate: false,
-                animateScale: true,
-                duration: 350
-              },
+              animation: false,
               plugins: {
                 legend: { display: false },
                 tooltip: {
@@ -11676,7 +12622,7 @@ try {
                 legend: { display: false },
                 baBarValueLabels: {
                   display: true,
-                  formatter: v => (v > 0 ? formatPhpOwnerDash(v) : '')
+                  formatMode: 'currencyNonZero'
                 },
                 tooltip: {
                   backgroundColor: '#F5F0E6',
@@ -11776,7 +12722,7 @@ try {
               legend: { display: false },
               baBarValueLabels: {
                 display: true,
-                formatter: v => formatPhpOwnerDash(v)
+                formatMode: 'currency'
               },
               tooltip: {
                 backgroundColor: '#F5F0E6',
@@ -11808,64 +12754,23 @@ try {
       }
 
       // -----------------------------------------------------------------------
-      // PILLAR 3B: PAYMENT RELIABILITY RISK TABLE (SINGLE SOURCE — NO REDUNDANT PILLS)
-      // -----------------------------------------------------------------------
-      const riskSummary = ba.predictive?.risk_summary || {};
-      const riskCountBadge = document.getElementById('baRiskCountBadge');
-      if (riskCountBadge) {
-        const hi = Number(riskSummary.high_count || 0);
-        const tot = Number(riskSummary.total_scored || 0);
-        riskCountBadge.textContent = hi > 0 ? `${hi} High Risk` : `${tot} Scored`;
-      }
-
-      const riskTbody = document.getElementById('baTenantRiskTableBody');
-      const riskRows = ba.predictive?.tenant_risk_scores || [];
-      if (riskTbody) {
-        if (riskRows.length === 0) {
-          riskTbody.innerHTML = `
-            <tr>
-              <td colspan="5" style="text-align:center;padding:24px;color:#8C6D43;">
-                No active tenants to score yet.
-              </td>
-            </tr>
-          `;
-        } else {
-          riskTbody.innerHTML = riskRows.map(t => {
-            const score = Number(t.risk_score || 0);
-            const tier = t.risk_tier || 'Low';
-            const barColor = tier === 'High' ? '#4A3728' : (tier === 'Medium' ? '#8C6D43' : '#B89B72');
-            const badgeStyle = tier === 'High'
-              ? 'background:#4A3728;color:#F5F0E6;'
-              : (tier === 'Medium' ? 'background:#8C6D43;color:#F5F0E6;' : 'background:#E8D8B0;color:#4A3728;');
-            return `
-              <tr>
-                <td>
-                  <div style="font-weight:800;color:#4A3728;">${escapeHtmlOwnerDash(t.tenant_name)}</div>
-                  <div style="font-size:11px;color:#8C6D43;font-weight:700;">${escapeHtmlOwnerDash(t.unit_number)}</div>
-                </td>
-                <td style="white-space:nowrap;">
-                  <div class="ba-risk-bar-track"><div class="ba-risk-bar-fill" style="width:${Math.max(5, score)}%;background:${barColor};"></div></div>
-                  <span style="font-size:10.5px;font-weight:800;padding:3px 8px;border-radius:9999px;${badgeStyle}">
-                    ${score}% · ${escapeHtmlOwnerDash(tier)}
-                  </span>
-                </td>
-                <td style="white-space:nowrap;">${formatPhpOwnerDash(t.unpaid_balance)}</td>
-                <td style="white-space:nowrap;">${Number(t.avg_days_late || 0).toFixed(1)}d <span style="color:#8C6D43;font-size:11px;">(${t.late_payments_count}/${t.total_bills})</span></td>
-                <td style="white-space:nowrap;">${Number(t.rejected_ratio_pct || 0).toFixed(0)}% <span style="color:#8C6D43;font-size:11px;">(${t.rejected_receipts_count})</span></td>
-              </tr>
-            `;
-          }).join('');
-        }
-      }
-
-      // -----------------------------------------------------------------------
-      // PILLAR 2B: UNIT COLLECTION & WATCHLIST TABLE (SINGLE TABLE — NO DUPLICATE CHART)
+      // PILLAR 2B: UNIT COLLECTION & WATCHLIST TABLE (RECONCILED WITH TOTAL RENT COLLECTED)
       // -----------------------------------------------------------------------
       const unitHealthRows = ba.diagnostic?.unit_health_index || [];
       const unitTbody = document.getElementById('baUnitOverviewTableBody');
+      const unitTfoot = document.getElementById('baUnitOverviewTableFoot');
+      const unitBadge = document.getElementById('baUnitCollectionBadge');
+      const totalUnitCollected = unitHealthRows.reduce((sum, u) => sum + Number(u.unit_collected_rent || 0), 0);
+      const totalUnitUnpaid = unitHealthRows.reduce((sum, u) => sum + Number(u.unit_unpaid_rent || 0), 0);
+      const totalUnitOpenReqs = unitHealthRows.reduce((sum, u) => sum + Number(u.open_tickets || 0), 0);
+
+      if (unitBadge) {
+        unitBadge.textContent = `All-Time Verified · ${formatPhpOwnerDash(totalUnitCollected)}`;
+      }
       if (unitTbody) {
         if (unitHealthRows.length === 0) {
           unitTbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#8C6D43;padding:24px;">No units configured yet.</td></tr>';
+          if (unitTfoot) unitTfoot.innerHTML = '';
         } else {
           unitTbody.innerHTML = unitHealthRows.map(u => {
             const tier = u.health_tier || 'healthy';
@@ -11885,6 +12790,19 @@ try {
               </tr>
             `;
           }).join('');
+          if (unitTfoot) {
+            unitTfoot.innerHTML = `
+              <tr style="background:rgba(232, 216, 176, 0.52);font-weight:800;border-top:2px solid rgba(140, 109, 67, 0.3);">
+                <td style="color:#4A3728;">Total (${unitHealthRows.length} ${unitHealthRows.length === 1 ? 'Unit' : 'Units'})</td>
+                <td style="white-space:nowrap;color:#4A3728;">${formatPhpOwnerDash(totalUnitCollected)}</td>
+                <td style="white-space:nowrap;color:#4A3728;">${formatPhpOwnerDash(totalUnitUnpaid)}</td>
+                <td style="white-space:nowrap;color:#4A3728;">${totalUnitOpenReqs} open</td>
+                <td style="white-space:nowrap;">
+                  <span style="font-size:10.5px;font-weight:800;padding:3px 9px;border-radius:9999px;background:#E8D8B0;color:#4A3728;">Reconciled</span>
+                </td>
+              </tr>
+            `;
+          }
         }
       }
 
@@ -11948,7 +12866,7 @@ try {
                 legend: { display: false },
                 baBarValueLabels: {
                   display: true,
-                  formatter: v => (v > 0 ? String(v) : '')
+                  formatMode: 'intNonZero'
                 },
                 tooltip: {
                   backgroundColor: '#F5F0E6',
@@ -11986,7 +12904,7 @@ try {
     // Load Deduplicated Owner Dashboard Overview & 4 BA Pillars
     async function loadDashboardAnalytics() {
       try {
-        const res = await fetch('api/analytics_api.php');
+        const res = await fetch('api/analytics_api.php', { cache: 'no-store' });
         const data = await res.json();
         if (data.status === 'success' && data.kpis) {
           const fin = data.kpis.financials || {};
@@ -11997,7 +12915,7 @@ try {
 
           // 1. Total Rent Collected (Single Source)
           const now = new Date();
-          const curMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+          const curMonthKey = data.current_month_key || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
           const monthlyArr = Array.isArray(data.charts?.monthly_collection_efficiency)
             ? data.charts.monthly_collection_efficiency
             : [];
@@ -12009,15 +12927,15 @@ try {
           const elPaidTag = document.getElementById('kpiPaidTag');
           const elRevSub = document.getElementById('kpiRevenueSubtitle');
           if (elRev) {
-            elRev.textContent = formatPhpOwnerDash(thisMonthCollected > 0 ? thisMonthCollected : allTimeCollected);
+            elRev.textContent = formatPhpOwnerDash(allTimeCollected);
           }
           if (elPaidTag) {
             elPaidTag.textContent = `${Number(fin.overall_collection_efficiency_pct || 0).toFixed(1)}% Paid`;
           }
           if (elRevSub) {
             elRevSub.textContent = thisMonthCollected > 0
-              ? `This month (${curMonthRow.month_label || curMonthKey}) · All-time: ${formatPhpOwnerDash(allTimeCollected)}`
-              : 'Approved rent collected (zero deductions)';
+              ? `All-time verified · This month (${curMonthRow.month_label || curMonthKey}): ${formatPhpOwnerDash(thisMonthCollected)}`
+              : 'All-time verified rent collected';
           }
 
           // 2. Pending & Unpaid Rent (Single Source)
@@ -12033,7 +12951,9 @@ try {
 
           // 3. Open Requests (Maintenance + Tenant Requests combined once)
           const openMaint = Number(maint.active_tickets || 0);
+          const resolvedMaint = Number(maint.resolved_tickets || 0);
           const pendReports = Number(reports.pending_reports || 0);
+          const revReports = Number(reports.reviewed_reports || 0);
           const totalOpen = openMaint + pendReports;
           const elOpenReq = document.getElementById('kpiOpenRequestsCount');
           const elMaintTag = document.getElementById('kpiMaintStatusTag');
@@ -12044,24 +12964,34 @@ try {
             elMaintTag.classList.toggle('accent', totalOpen > 0);
           }
           if (elOpenReqSub) {
-            elOpenReqSub.textContent = `${openMaint} Maintenance · ${pendReports} Tenant Request${pendReports === 1 ? '' : 's'}`;
+            elOpenReqSub.textContent = `${openMaint} Maintenance · ${pendReports} Tenant Report${pendReports === 1 ? '' : 's'}`;
           }
 
-          const pendBadge = document.getElementById('pendingReportsCountBadge');
-          if (pendBadge) pendBadge.textContent = String(pendReports);
+          // Reconcile sidebar & tab count badges with live analytics
+          const syncBadge = (id, val, hideWhenZero = false) => {
+            const b = document.getElementById(id);
+            if (!b) return;
+            b.textContent = String(val);
+            if (hideWhenZero) {
+              b.style.display = val > 0 ? 'inline-flex' : 'none';
+            }
+          };
+          syncBadge('sidebarPaymentCountBadge', pendingApprovals, true);
+          syncBadge('pendingVerificationCountBadge', pendingApprovals, false);
+          syncBadge('sidebarTicketCountBadge', openMaint, true);
+          syncBadge('activeTicketCountBadge', openMaint, false);
+          syncBadge('completedTicketCountBadge', resolvedMaint, false);
+          syncBadge('sidebarReportCountBadge', pendReports, true);
+          syncBadge('pendingReportsCountBadge', pendReports, false);
+          syncBadge('reviewedReportsCountBadge', revReports, false);
 
-          // 5. Hydrate all 4 Business Analytics Pillars
+          // 5. Hydrate all Business Analytics Charts & Reconciled Unit Collection Table
           if (data.business_analytics) {
             renderBusinessAnalyticsPillars(data.business_analytics, monthlyArr, data.kpis);
           }
 
           if (window.lucide && typeof window.lucide.createIcons === 'function') {
             window.lucide.createIcons();
-          }
-
-          // 6. Render Monthly Rent Overview Chart
-          if (typeof RentConnectCharts !== 'undefined' && typeof RentConnectCharts.initCharts === 'function') {
-            RentConnectCharts.initCharts(data);
           }
         }
       } catch (e) {
@@ -12072,6 +13002,10 @@ try {
     document.addEventListener('DOMContentLoaded', () => {
       initGlobalOwnerSearch();
       loadDashboardAnalytics();
+      if (typeof renderCompletedTicketsView === 'function') renderCompletedTicketsView(true);
+      if (typeof renderReportsFolderViews === 'function') renderReportsFolderViews(true);
+      if (typeof applyPaymentFilters === 'function') applyPaymentFilters(true);
+      if (typeof applyArchivedFilters === 'function') applyArchivedFilters(true);
       const urlParams = new URLSearchParams(window.location.search);
       if (urlParams.get('tab') === 'archived' || urlParams.get('section') === 'archived' || window.location.hash === '#directoryArchivedView') {
         if (typeof switchSection === 'function' && typeof switchDirectoryTab === 'function') {

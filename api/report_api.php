@@ -244,12 +244,21 @@ try {
             exit;
         }
 
-        $category = trim((string)($input['request_category'] ?? ($input['category'] ?? 'General Request')));
+        $rawCategory = trim((string)($input['request_category'] ?? ($input['category'] ?? 'General Request')));
+        $customRequestType = trim((string)($input['custom_request_type'] ?? ($input['custom_category'] ?? '')));
         $subject = trim((string)($input['request_specification'] ?? ($input['specification'] ?? ($input['subject'] ?? ''))));
         $details = trim((string)($input['request_description'] ?? ($input['description'] ?? ($input['details'] ?? ''))));
 
-        if ($category === '') {
-            $category = 'General Request';
+        if (in_array(strtolower($rawCategory), ['others', 'other...', 'other'], true)) {
+            if ($customRequestType === '') {
+                http_response_code(422);
+                echo json_encode(['status' => 'error', 'message' => 'Please specify the type of request when selecting Others.']);
+                exit;
+            }
+            $cleanCustom = preg_replace('/\s+/', ' ', $customRequestType);
+            $category = mb_substr('Others: ' . $cleanCustom, 0, 80);
+        } else {
+            $category = $rawCategory !== '' ? mb_substr($rawCategory, 0, 80) : 'General Request';
         }
 
         if ($subject === '' || $details === '') {
