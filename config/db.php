@@ -102,6 +102,7 @@ require_once dirname(__DIR__) . '/includes/storage_service.php';
             // PostgreSQL ALTER TABLE ADD COLUMN IF NOT EXISTS without MySQL-specific AFTER keyword
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS live_photo_filename VARCHAR(255) NULL");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS face_descriptor TEXT NULL");
+            $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS active_session_token VARCHAR(64) NULL");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_id_path VARCHAR(255) NULL");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_id_type VARCHAR(50) NULL");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_notes TEXT NULL");

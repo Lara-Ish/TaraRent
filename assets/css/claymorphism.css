@@ -4779,3 +4779,162 @@ svg.lucide {
   box-shadow: 0 2px 6px rgba(34, 23, 9, 0.25), inset 0 1px 2px rgba(0, 0, 0, 0.25) !important;
 }
 
+/* ==========================================================================
+   MOBILE DRAWER CLOSE & STICKY MODAL BACK/CLOSE BUTTONS
+   Desktop layouts remain untouched; controls activate below mobile/tablet thresholds.
+   ========================================================================== */
+.mobile-sidebar-close-btn {
+  display: none !important;
+}
+
+@media (max-width: 960px) {
+  body.admin-warm-theme #appSidebar.clay-sidebar #sidebarToggleBtn,
+  body.tenant-portal-shell #appSidebar.clay-sidebar #sidebarToggleBtn,
+  body.admin-warm-theme #appSidebar.clay-sidebar.retracted #sidebarToggleBtn,
+  body.tenant-portal-shell #appSidebar.clay-sidebar.retracted #sidebarToggleBtn {
+    display: none !important;
+  }
+
+  .mobile-sidebar-close-btn {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    min-width: 38px !important;
+    min-height: 38px !important;
+    width: 40px !important;
+    height: 40px !important;
+    padding: 0 !important;
+    margin-left: auto !important;
+    border-radius: 9999px !important;
+    background: #4A3728 !important;
+    color: #F5F0E6 !important;
+    border: 1.5px solid rgba(255, 253, 248, 0.35) !important;
+    box-shadow: 0 4px 12px rgba(48, 35, 19, 0.28) !important;
+    cursor: pointer !important;
+    flex-shrink: 0 !important;
+    touch-action: manipulation;
+    transition: background-color 0.18s ease, transform 0.16s ease !important;
+    z-index: 1002 !important;
+  }
+
+  .mobile-sidebar-close-btn:hover {
+    background: #3E2723 !important;
+    transform: scale(1.05);
+  }
+
+  .mobile-sidebar-close-btn:active {
+    transform: scale(0.96);
+  }
+}
+
+@media (max-width: 768px) {
+  /* Prominent, Touch-Friendly Close Buttons Across All Mobile Modals & Detail Views */
+  .modal-backdrop .modal-close-btn,
+  .modal-backdrop .td-modal-close-btn,
+  .modal-backdrop .resident-reg-close,
+  .modal-backdrop .tararent-modal-close-btn,
+  #btnCloseTicketPhotoLightbox,
+  #btnCloseReportPhotoLightbox {
+    min-width: 38px !important;
+    min-height: 38px !important;
+    width: 38px !important;
+    height: 38px !important;
+    border-radius: 9999px !important;
+    background: #EFE3CC !important;
+    color: #4A3728 !important;
+    border: 1.5px solid rgba(140, 109, 67, 0.45) !important;
+    box-shadow: 0 3px 10px rgba(48, 35, 19, 0.16) !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    cursor: pointer !important;
+    flex-shrink: 0 !important;
+    touch-action: manipulation;
+  }
+
+  .modal-backdrop .modal-close-btn svg,
+  .modal-backdrop .td-modal-close-btn svg,
+  .modal-backdrop .resident-reg-close svg,
+  .modal-backdrop .tararent-modal-close-btn svg,
+  #btnCloseTicketPhotoLightbox svg,
+  #btnCloseReportPhotoLightbox svg {
+    width: 18px !important;
+    height: 18px !important;
+    stroke-width: 2.4;
+  }
+
+  #archivedTenantModal .modal-close-btn {
+    background: #4A3728 !important;
+    color: #F5F0E6 !important;
+    border-color: rgba(255, 253, 248, 0.35) !important;
+  }
+
+  /* Keep Scrolling Modals Sticky-Header Safe on Small Screens */
+  .clay-modal,
+  .ticket-details-modal-box,
+  .archived-modal-box,
+  .moveout-modal-box,
+  .owner-delete-modal-box {
+    padding: 20px 16px !important;
+  }
+
+  :is(
+    #paymentDetailsModal .clay-modal,
+    #configureRentModal .clay-modal,
+    #ticketDetailsModal .ticket-details-modal-box,
+    #reportDetailsModal .clay-modal,
+    #archivedTenantDetailsModal .archived-modal-box,
+    #ownerDeleteConfirmModal .owner-delete-modal-box,
+    #moveOutConfirmModal .moveout-modal-box,
+    #announcementModal .clay-modal,
+    #modalTenantProfileId .clay-modal,
+    #profileAdjustmentModal .clay-modal,
+    #editAccountInfoModal .clay-modal,
+    #verificationActionPromptModal .clay-modal,
+    #tenantPaymentDetailsModal .clay-modal,
+    #tenantTicketModal .clay-modal,
+    #tenantReportModal .clay-modal
+  ) > div:first-of-type {
+    position: sticky !important;
+    top: -20px !important;
+    z-index: 45 !important;
+    background: var(--clay-card-bg, #FCFBF9) !important;
+    margin: -20px -16px 16px -16px !important;
+    padding: 14px 16px 12px 16px !important;
+    border-bottom: 1px solid rgba(140, 109, 67, 0.24) !important;
+    box-shadow: 0 4px 12px rgba(48, 35, 19, 0.08);
+    border-radius: 18px 18px 0 0;
+  }
+
+  :is(
+    #viewIdImageModal > div,
+    #viewReceiptImageModal > div,
+    #ticketPhotoLightboxModal > div,
+    #reportPhotoLightboxModal > div,
+    #requestAttachmentLightboxModal > div
+  ) > div:first-of-type {
+    position: sticky !important;
+    top: 0 !important;
+    z-index: 45 !important;
+    background: #FFFFFF !important;
+  }
+
+  /* Sticky Top-Right Close Button for Positioned-Close Scrolling Modals */
+  #tenantDetailsModal .td-modal-close-btn,
+  #addTenantModal .resident-reg-close,
+  #verifyAccountModal .tararent-modal-close-btn,
+  #tenantCredentialsModal .modal-close-btn {
+    position: sticky !important;
+    top: 0 !important;
+    right: auto !important;
+    float: right !important;
+    margin: 0 0 8px 8px !important;
+    z-index: 65 !important;
+  }
+
+  #addTenantModal .resident-reg-header {
+    padding: 0 42px;
+  }
+}
+
+

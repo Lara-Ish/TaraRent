@@ -16,6 +16,7 @@ if (session_status() === PHP_SESSION_NONE) {
 header('Content-Type: application/json; charset=utf-8');
 
 require_once __DIR__ . '/config/db.php';
+require_once __DIR__ . '/config/auth.php';
 require_once __DIR__ . '/config/credentials.php';
 require_once __DIR__ . '/includes/verification_service.php';
 require_once __DIR__ . '/includes/access_control.php';
@@ -176,15 +177,10 @@ if (isset($_SERVER['HTTP_X_MOCK_FACE_USER'])) {
             exit;
         }
 
-        session_regenerate_id(true);
-        $_SESSION['user_id']     = (int)$matchedUser['id'];
-        $_SESSION['username']    = $matchedUser['username'];
-        $_SESSION['name']        = $matchedUser['name'];
-        $_SESSION['email']       = $matchedUser['email'];
-        $_SESSION['role']        = $matchedUser['role'];
-        $_SESSION['phone']       = $matchedUser['phone'];
-        $_SESSION['unit_id']     = $matchedUser['unit_id'] ? (int)$matchedUser['unit_id'] : null;
-        $_SESSION['unit_number'] = $matchedUser['unit_number'] ?? null;
+        Auth::establishAuthenticatedSession($pdo, $matchedUser, true);
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
 
         $role = strtolower((string)$matchedUser['role']);
         $redirectUrl = in_array($role, ['landlord', 'admin'], true) ? 'admin_dashboard.php' : 'tenant_portal.php';
@@ -367,17 +363,10 @@ if ($matchedUser !== null) {
         }
     }
 
-    session_regenerate_id(true);
-
-    $_SESSION['user_id']     = (int)$matchedUser['id'];
-    $_SESSION['username']    = $matchedUser['username'];
-    $_SESSION['name']        = $matchedUser['name'];
-    $_SESSION['email']       = $matchedUser['email'];
-    $_SESSION['role']        = $matchedUser['role'];
-    $_SESSION['phone']       = $matchedUser['phone'];
-    $_SESSION['unit_id']     = $matchedUser['unit_id'] ? (int)$matchedUser['unit_id'] : null;
-    $_SESSION['unit_number'] = $matchedUser['unit_number'] ?? null;
-    $_SESSION['user']        = $matchedUser;
+    Auth::establishAuthenticatedSession($pdo, $matchedUser, true);
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
 
     $redirectUrl = in_array($role, ['landlord', 'admin'], true) ? 'admin_dashboard.php' : 'tenant_portal.php';
 

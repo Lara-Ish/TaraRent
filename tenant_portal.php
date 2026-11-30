@@ -18,6 +18,9 @@ require_once __DIR__ . '/includes/tenant_service.php';
 Auth::requireTenant();
 
 $user = Auth::user();
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 $pdo = Database::getConnection();
 
 // Fetch comprehensive tenant account status via centralized AccessControl
@@ -202,9 +205,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
             }
         }
 
-        // Generate unique filename: receipt_tenantID_timestamp.ext
+        // Generate unique filename scoped to user ID: receipt_u{tenantID}_{timestamp}_{random}.ext
         $timestamp = time();
-        $safeName = "receipt_{$tenantId}_{$timestamp}_" . bin2hex(random_bytes(4)) . ".{$origExt}";
+        $safeName = "receipt_u{$tenantId}_{$timestamp}_" . bin2hex(random_bytes(6)) . ".{$origExt}";
 
         // Upload directly to Supabase Cloud Storage bucket 'receipts'
         $publicReceiptUrl = uploadToSupabaseStorage($file['tmp_name'], $safeName, 'receipts');
@@ -219,63 +222,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
         exit;
     }
 
-    // 4. Database Insertion (PHP/PDO):
-    // Insert new payment record with hardcoded initial status 'pending'
-    $insertStmt = $pdo->prepare("
-        INSERT INTO payments (
-            tenant_id,
-            unit_id,
-            payment_type,
-            billing_cycle,
-            due_date,
-            base_rent_amount,
-            additional_space_fee,
-            amount_due,
-            amount_paid,
-            payment_date,
-            status,
-            payment_method,
-            receipt_filename,
-            verified_by_landlord,
-            created_at
-        ) VALUES (
-            :tenant_id,
-            :unit_id,
-            :payment_type,
-            :billing_cycle,
-            :due_date,
-            :base_rent_amount,
-            0.00,
-            :amount_due,
-            :amount_paid,
-            CURRENT_DATE,
-            'pending',
-            :payment_method,
-            :receipt_filename,
-            FALSE,
-            NOW()
-        )
-    ");
+    // 4. Database Insertion (PHP/PDO Transaction):
+    try {
+        $pdo->beginTransaction();
 
-    $insertStmt->execute([
-        ':tenant_id'        => $tenantId,
-        ':unit_id'          => $unitId,
-        ':payment_type'     => $paymentType,
-        ':billing_cycle'    => $billingCycle,
-        ':due_date'         => $dueDate,
-        ':base_rent_amount' => $baseRent,
-        ':amount_due'       => $amountDue,
-        ':amount_paid'      => $amount,
-        ':payment_method'   => $fullPaymentMethod,
-        ':receipt_filename' => $receiptFilename
-    ]);
+        // Insert new payment record with hardcoded initial status 'pending'
+        $insertStmt = $pdo->prepare("
+            INSERT INTO payments (
+                tenant_id,
+                unit_id,
+                payment_type,
+                billing_cycle,
+                due_date,
+                base_rent_amount,
+                additional_space_fee,
+                amount_due,
+                amount_paid,
+                payment_date,
+                status,
+                payment_method,
+                receipt_filename,
+                verified_by_landlord,
+                created_at
+            ) VALUES (
+                :tenant_id,
+                :unit_id,
+                :payment_type,
+                :billing_cycle,
+                :due_date,
+                :base_rent_amount,
+                0.00,
+                :amount_due,
+                :amount_paid,
+                CURRENT_DATE,
+                'pending',
+                :payment_method,
+                :receipt_filename,
+                FALSE,
+                NOW()
+            )
+        ");
 
-    $newPaymentId = (int)$pdo->lastInsertId();
+        $insertStmt->execute([
+            ':tenant_id'        => $tenantId,
+            ':unit_id'          => $unitId,
+            ':payment_type'     => $paymentType,
+            ':billing_cycle'    => $billingCycle,
+            ':due_date'         => $dueDate,
+            ':base_rent_amount' => $baseRent,
+            ':amount_due'       => $amountDue,
+            ':amount_paid'      => $amount,
+            ':payment_method'   => $fullPaymentMethod,
+            ':receipt_filename' => $receiptFilename
+        ]);
 
-    // Clean up unpaid placeholder if the tenant paid an outstanding unpaid bill
-    if ($targetPaymentId > 0) {
-        $delStmt = $pdo->prepare("DELETE FROM payments WHERE id = :id AND tenant_id = :tid AND status = 'unpaid' AND amount_paid = 0");
-        $delStmt->execute([':id' => $targetPaymentId, ':tid' => $tenantId]);
+        $newPaymentId = (int)$pdo->lastInsertId();
+
+        // Clean up unpaid placeholder if the tenant paid an outstanding unpaid bill
+        if ($targetPaymentId > 0) {
+            $delStmt = $pdo->prepare("DELETE FROM payments WHERE id = :id AND tenant_id = :tid AND status = 'unpaid' AND amount_paid = 0");
+            $delStmt->execute([':id' => $targetPaymentId, ':tid' => $tenantId]);
+        }
+
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        error_log('[tenant_portal.php] Payment insert error: ' . $e->getMessage());
+        header('Location: tenant_portal.php?section=tenantPayments&error=db_error');
+        exit;
     }
 
     // 5. Notify Landlords
@@ -635,11 +651,11 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
   <!-- Typography -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Claymorphism Design System, Aligned Layout Shell & Shared Sidebar Controller -->
-  <link rel="stylesheet" href="assets/css/claymorphism.css?v=20261112">
-  <link rel="stylesheet" href="assets/css/tenant_theme.css?v=20261121f">
+  <link rel="stylesheet" href="assets/css/claymorphism.css?v=20261130d">
+  <link rel="stylesheet" href="assets/css/tenant_theme.css?v=20261130e">
   <script src="assets/js/sidebar.js?v=20261112b"></script>
 
   <!-- Dedicated OCR Library (Tesseract.js) -->
@@ -1136,6 +1152,97 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
     .payment-tracker-card:active {
       transform: translateY(0);
     }
+
+    /* Tracker Status Filter Header & Empty State */
+    .rc-tracker-header-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px 18px;
+      margin-bottom: 18px;
+    }
+    .rc-tracker-filter-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+      flex-shrink: 0;
+    }
+    .rc-tracker-filter-label {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: #4A3728;
+      white-space: nowrap;
+    }
+    .rc-tracker-filter-select-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .rc-tracker-filter-select {
+      appearance: none;
+      -webkit-appearance: none;
+      background: linear-gradient(180deg, #FFFDF9 0%, #F5F0E6 100%);
+      color: #3E2723;
+      border: 1.5px solid rgba(140, 109, 67, 0.45);
+      border-radius: 12px;
+      padding: 8px 36px 8px 14px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 800;
+      min-width: 165px;
+      min-height: 40px;
+      cursor: pointer;
+      box-shadow: 0 3px 8px rgba(74, 55, 40, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+    }
+    .rc-tracker-filter-select:hover,
+    .rc-tracker-filter-select:focus {
+      outline: none;
+      border-color: #56380E;
+      box-shadow: 0 0 0 3px rgba(184, 155, 114, 0.28);
+    }
+    .rc-tracker-filter-caret {
+      position: absolute;
+      right: 12px;
+      top: 50%;
+      transform: translateY(-50%);
+      font-size: 10px;
+      color: #4A3728;
+      pointer-events: none;
+      line-height: 1;
+    }
+    .rc-tracker-filter-empty {
+      padding: 34px 18px;
+      border-radius: 16px;
+      background: #FAF7F2;
+      border: 1.5px dashed rgba(140, 109, 67, 0.4);
+      text-align: center;
+      color: #7A6245;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    @media (max-width: 640px) {
+      .rc-tracker-header-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .rc-tracker-filter-group {
+        width: 100%;
+        margin-left: 0;
+      }
+      .rc-tracker-filter-select-wrap {
+        flex: 1;
+        min-width: 0;
+      }
+      .rc-tracker-filter-select {
+        width: 100%;
+        min-width: 0;
+        min-height: 42px;
+        font-size: 16px;
+      }
+    }
   </style>
   <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
   <script src="assets/js/lucide_init.js?v=20261112"></script>
@@ -1330,15 +1437,27 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         <!-- Dashboard Verification Notification Banner for dynamic JS alerts -->
         <div id="dashboardVerificationAlert" class="dashboard-verification-alert" style="display: none; margin: 0 0 16px 0; opacity: 1; transition: opacity 0.5s ease, transform 0.5s ease;"></div>
 
-        <!-- Prominent Welcome Section -->
+        <!-- Dynamic Time-Based Greeting & Real-Time Clock (Matches Owner Portal Header) -->
         <?php
           $tenantFullName = trim((string)($user['name'] ?? 'Resident'));
           $tenantNameParts = preg_split('/\s+/', $tenantFullName);
           $tenantFirstName = !empty($tenantNameParts[0]) ? $tenantNameParts[0] : 'Resident';
+          $tenantManilaNow = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+          $tenantHour = (int)$tenantManilaNow->format('G');
+          $tenantGreetingText = ($tenantHour >= 5 && $tenantHour < 12)
+            ? 'Good Morning'
+            : (($tenantHour >= 12 && $tenantHour < 18) ? 'Good Afternoon' : 'Good Evening');
+          $tenantClockDisplay = $tenantManilaNow->format('l, F j, Y') . ' • ' . $tenantManilaNow->format('g:i:s A');
         ?>
-        <h1 class="tenant-dash-welcome-title">
-          Welcome home, <span class="tenant-dash-welcome-name"><?= htmlspecialchars($tenantFirstName) ?></span>!
-        </h1>
+        <div class="owner-welcome-bar">
+          <div>
+            <h1 class="owner-welcome-title">
+              <span id="tenantGreetingPrefix"><?= htmlspecialchars($tenantGreetingText) ?></span>, <?= htmlspecialchars($tenantFirstName) ?>!
+            </h1>
+            <p class="owner-welcome-sub">Resident Portal Overview — monitor your rent status, payment history, and maintenance requests.</p>
+          </div>
+          <div id="tenantLiveDateTime" class="owner-live-clock" aria-live="off"><?= htmlspecialchars($tenantClockDisplay) ?></div>
+        </div>
 
         <!-- Account Verification Notice (Only visible when unverified or pending review) -->
         <?php if (!$isTenantVerified): ?>
@@ -1368,36 +1487,47 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             default   => 'status-unpaid',
           };
         ?>
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+        <div class="ba-unified-kpi-grid">
           <!-- 1. Current Rent Status -->
-          <div class="tenant-dash-summary-card">
-            <div class="tenant-dash-card-title">CURRENT RENT STATUS</div>
-            <div class="tenant-dash-outlined-val <?= $rentStatusCssClass ?>"><?= htmlspecialchars($rentStatusDisplay) ?></div>
-            <div class="tenant-dash-card-bottom">
-              <div>Due: <?= htmlspecialchars($shortDueDateDisplay) ?></div>
-              <div>
-                <button type="button" class="tenant-dash-card-link" onclick="switchTenantSection('tenantPayments', document.getElementById('navTenantPayments'))">Upload Now</button>
+          <div class="kpi-card">
+            <div class="kpi-card-top-row">
+              <span class="kpi-label" style="margin:0;">Current Rent Status</span>
+              <span class="kpi-pill-tag <?= strtoupper((string)$rentStatusDisplay) !== 'PAID' ? 'accent' : '' ?>">Due <?= htmlspecialchars($shortDueDateDisplay) ?></span>
+            </div>
+            <div>
+              <div class="kpi-value <?= $rentStatusCssClass ?>"><?= htmlspecialchars($rentStatusDisplay) ?></div>
+              <div class="kpi-subtitle">
+                <span>Balance: ₱<?= $rentBalanceDisplay ?> ·</span>
+                <button type="button" class="tenant-dash-card-link" onclick="switchTenantSection('tenantPayments', document.getElementById('navTenantPayments'))">Upload Now &rarr;</button>
               </div>
             </div>
           </div>
 
           <!-- 2. Active Maintenance -->
-          <div class="tenant-dash-summary-card">
-            <div class="tenant-dash-card-title">ACTIVE MAINTENANCE</div>
-            <div class="tenant-dash-outlined-val">(<?= (int)$activeTicketsCount ?>)</div>
-            <div class="tenant-dash-card-bottom">
-              <button type="button" class="tenant-dash-card-link" onclick="switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'))">Submit Report or Maintenance</button>
+          <div class="kpi-card">
+            <div class="kpi-card-top-row">
+              <span class="kpi-label" style="margin:0;">Active Maintenance</span>
+              <span class="kpi-pill-tag <?= $activeTicketsCount > 0 ? 'accent' : '' ?>"><?= $activeTicketsCount > 0 ? 'In Progress' : 'All Clear' ?></span>
+            </div>
+            <div>
+              <div class="kpi-value"><?= (int)$activeTicketsCount ?></div>
+              <div class="kpi-subtitle">
+                <button type="button" class="tenant-dash-card-link" onclick="switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'))">Submit Report or Maintenance &rarr;</button>
+              </div>
             </div>
           </div>
 
           <!-- 3. Resolved Repairs -->
-          <div class="tenant-dash-summary-card">
-            <div class="tenant-dash-card-title">RESOLVED REPAIRS</div>
-            <div class="tenant-dash-outlined-val">(<?= (int)$resolvedTicketsCount ?>)</div>
-            <div class="tenant-dash-card-bottom">
-              <div>Due: <?= htmlspecialchars($shortDueDateDisplay) ?></div>
-              <div>
-                <button type="button" class="tenant-dash-card-link" onclick="switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'))">View History</button>
+          <div class="kpi-card">
+            <div class="kpi-card-top-row">
+              <span class="kpi-label" style="margin:0;">Resolved Repairs</span>
+              <span class="kpi-pill-tag">Completed</span>
+            </div>
+            <div>
+              <div class="kpi-value"><?= (int)$resolvedTicketsCount ?></div>
+              <div class="kpi-subtitle">
+                <span>Next Due: <?= htmlspecialchars($shortDueDateDisplay) ?> ·</span>
+                <button type="button" class="tenant-dash-card-link" onclick="switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'))">View History &rarr;</button>
               </div>
             </div>
           </div>
@@ -1408,50 +1538,75 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           <!-- Left: RECENT MAINTENANCE LOGS (~67% width) -->
           <div class="lg:col-span-2 tenant-dash-main-container">
             <div>
-              <h2 class="tenant-dash-section-title">RECENT MAINTENANCE LOGS</h2>
-              <div class="space-y-1">
-                <?php if (empty($myTickets)): ?>
-                  <div style="padding: 24px 16px; text-align: center; font-size: 13.5px; font-weight: 700; color: #5C4324; background: rgba(66, 43, 11, 0.05); border-radius: 10px; border: 1px dashed rgba(66, 43, 11, 0.25);">
-                    No maintenance requests logged yet.
-                  </div>
-                <?php else: ?>
-                  <?php foreach (array_slice($myTickets, 0, 5) as $tk): 
-                    $tkStatus = $tk['status'] ?? 'Pending';
-                    $stLower = strtolower((string)$tkStatus);
-                    $badgeBg = 'rgba(217, 119, 6, 0.15)';
-                    $badgeColor = '#92400e';
-                    $badgeBorder = '#d97706';
-                    if (in_array($stLower, ['on-going', 'ongoing', 'assigned', 'in_progress'], true)) {
-                      $badgeBg = 'rgba(37, 99, 235, 0.15)';
-                      $badgeColor = '#1d4ed8';
-                      $badgeBorder = '#3b82f6';
-                    } elseif (in_array($stLower, ['done', 'resolved', 'closed'], true)) {
-                      $badgeBg = 'rgba(22, 163, 74, 0.15)';
-                      $badgeColor = '#15803d';
-                      $badgeBorder = '#22c55e';
-                    }
-                  ?>
-                  <div class="tenant-dash-log-row" 
-                       onclick="openTenantTicketModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>)"
-                       title="Click to view details for Ticket #MT-<?= str_pad((string)$tk['id'], 4, '0', STR_PAD_LEFT) ?>">
-                    <div class="tenant-dash-log-date"><?= date('d F, Y', strtotime($tk['created_at'])) ?></div>
-                    <div class="tenant-dash-log-desc" title="<?= htmlspecialchars($tk['title']) ?>"><?= htmlspecialchars($tk['title']) ?></div>
-                    <span class="tenant-dash-log-badge" style="background: <?= $badgeBg ?>; color: <?= $badgeColor ?>; border-color: <?= $badgeBorder ?>;"><?= htmlspecialchars($tkStatus) ?></span>
-                  </div>
-                  <?php endforeach; ?>
-                <?php endif; ?>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px;">
+                <div>
+                  <h2 class="tenant-dash-section-title">Recent Maintenance Logs</h2>
+                  <p style="margin: 3px 0 0 0; font-size: 12.5px; font-weight: 500; color: #8C6D43;">Click any row to view ticket details and owner remarks</p>
+                </div>
               </div>
+
+              <?php if (empty($myTickets)): ?>
+                <div style="padding: 28px 16px; text-align: center; font-size: 13.5px; font-weight: 600; color: #7A6245; background: #FAF7F2; border-radius: 14px; border: 1px dashed rgba(140, 109, 67, 0.35);">
+                  No maintenance requests logged yet.
+                </div>
+              <?php else: ?>
+                <div class="rc-unified-table-card">
+                  <div class="rc-unified-table-wrap">
+                    <table class="rc-unified-table">
+                      <thead>
+                        <tr>
+                          <th>Date Submitted</th>
+                          <th>Issue</th>
+                          <th style="text-align: right;">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <?php foreach (array_slice($myTickets, 0, 5) as $tk):
+                          $tkStatus = $tk['status'] ?? 'Pending';
+                          $stLower = strtolower((string)$tkStatus);
+                          $pillModifier = 'rc-status-pill--pending';
+                          if (in_array($stLower, ['on-going', 'ongoing', 'assigned', 'in_progress'], true)) {
+                            $pillModifier = 'rc-status-pill--ongoing';
+                          } elseif (in_array($stLower, ['done', 'resolved', 'closed'], true)) {
+                            $pillModifier = 'rc-status-pill--done';
+                          }
+                        ?>
+                        <tr class="rc-unified-row"
+                            role="button"
+                            tabindex="0"
+                            onclick="openTenantTicketModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>)"
+                            onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openTenantTicketModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>);}"
+                            title="Click to view details for Ticket #MT-<?= str_pad((string)$tk['id'], 4, '0', STR_PAD_LEFT) ?>">
+                          <td data-label="Date" style="white-space: nowrap; color: #6E5330; font-weight: 700;">
+                            <?= date('M j, Y', strtotime($tk['created_at'])) ?>
+                          </td>
+                          <td data-label="Issue" style="font-weight: 700; color: #3E2723;">
+                            <?= htmlspecialchars($tk['title']) ?>
+                          </td>
+                          <td data-label="Status" style="text-align: right; white-space: nowrap;">
+                            <span class="rc-status-pill <?= $pillModifier ?>"><?= htmlspecialchars($tkStatus) ?></span>
+                          </td>
+                        </tr>
+                        <?php endforeach; ?>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              <?php endif; ?>
             </div>
             <div style="padding-top: 16px;">
-              <button type="button" class="tenant-dash-viewall-btn" onclick="switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'))">View all...</button>
+              <button type="button" class="tenant-dash-viewall-btn" onclick="switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'))">View all requests &rarr;</button>
             </div>
           </div>
 
           <!-- Right: PAYMENT SUMMARY (~33% width) -->
           <div class="lg:col-span-1 tenant-dash-main-container">
             <div>
-              <h2 class="tenant-dash-section-title">PAYMENT SUMMARY</h2>
-              <div class="space-y-2 mt-4">
+              <div style="margin-bottom: 14px;">
+                <h2 class="tenant-dash-section-title">Payment Summary</h2>
+                <p style="margin: 3px 0 0 0; font-size: 12.5px; font-weight: 500; color: #8C6D43;">Current billing cycle &amp; account standing</p>
+              </div>
+              <div class="space-y-2 mt-2">
                 <div class="tenant-dash-pay-item">
                   <span class="tenant-dash-pay-label">Assigned Unit</span>
                   <span class="tenant-dash-pay-val"><?= htmlspecialchars($unit['unit_number'] ?? 'Unit 1') ?></span>
@@ -1470,7 +1625,15 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                 </div>
                 <div class="tenant-dash-pay-item">
                   <span class="tenant-dash-pay-label">Current Status</span>
-                  <span class="tenant-dash-pay-val" style="font-size: 11px; padding: 2px 8px; border-radius: 9999px; font-weight: 800; <?= $rentStatusDisplay === 'PAID' ? 'background: #dcfce7; color: #15803d; border: 1px solid #86efac;' : ($rentStatusDisplay === 'PENDING' ? 'background: #fef3c7; color: #92400e; border: 1px solid #fde68a;' : 'background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5;') ?>">
+                  <?php
+                    $overviewPayPill = match ($rentStatusDisplay) {
+                      'PAID' => 'rc-status-pill--paid',
+                      'PENDING' => 'rc-status-pill--pending',
+                      'OVERDUE' => 'rc-status-pill--overdue',
+                      default => 'rc-status-pill--unpaid',
+                    };
+                  ?>
+                  <span class="rc-status-pill <?= $overviewPayPill ?>">
                     <?= htmlspecialchars($rentStatusDisplay) ?>
                   </span>
                 </div>
@@ -1489,7 +1652,14 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
 
       <!-- CATEGORY 2: LOG MAINTENANCE -->
       <section id="tenantMaintenance" class="app-view-section">
-        <div class="max-w-4xl mx-auto maintenance-folder-shell" id="maintenanceFolderShell">
+        <div class="dashboard-header-bar">
+          <div class="dashboard-title-group">
+            <h1>Maintenance Requests</h1>
+            <p>Submit repair tickets for your unit and track resolution updates from property management</p>
+          </div>
+        </div>
+
+        <div class="w-full maintenance-folder-shell" id="maintenanceFolderShell">
           <div class="maintenance-folder-tabs" role="tablist" aria-label="Maintenance Views">
             <button type="button"
                     class="maintenance-folder-tab active"
@@ -1639,7 +1809,21 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
 
             <!-- 2. TRACK SECTION -->
             <div id="track-section" class="w-full hidden">
-              <h2 class="text-2xl md:text-3xl font-black text-[#422B0B] mb-6 tracking-wide text-center sm:text-left" style="color: #422B0B !important;">Track Maintenance Requests</h2>
+              <div class="rc-tracker-header-row">
+                <h2 class="text-2xl md:text-3xl font-black text-[#422B0B] m-0 tracking-wide text-center sm:text-left" style="color: #422B0B !important;">Track Maintenance Requests</h2>
+                <div class="rc-tracker-filter-group">
+                  <label class="rc-tracker-filter-label" for="maintenanceTrackerStatusFilter">Status:</label>
+                  <div class="rc-tracker-filter-select-wrap">
+                    <select id="maintenanceTrackerStatusFilter" class="rc-tracker-filter-select" aria-label="Filter maintenance requests by status">
+                      <option value="all">All Statuses</option>
+                      <option value="pending">Pending</option>
+                      <option value="in progress">In Progress</option>
+                      <option value="done">Done</option>
+                    </select>
+                    <span class="rc-tracker-filter-caret" aria-hidden="true">▼</span>
+                  </div>
+                </div>
+              </div>
 
               <div id="ticketHistoryContainer" class="flex flex-col gap-6">
                 <?php if (empty($myTickets)): ?>
@@ -1655,21 +1839,24 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                     $tkCategory = !empty($tk['category']) ? $tk['category'] : 'General';
                     $progressPct = 25;
                     $stLower = strtolower((string)$tkStatus);
-                    $statusBadgeClass = 'bg-amber-100 text-amber-900 border-amber-300';
-                    if (in_array($stLower, ['on-going', 'ongoing', 'assigned', 'in_progress'], true)) {
+                    $statusBadgeClass = 'rc-status-pill rc-status-pill--pending';
+                    $tkFilterStatus = 'pending';
+                    if (in_array($stLower, ['on-going', 'ongoing', 'assigned', 'in_progress', 'in progress'], true)) {
                       $progressPct = 65;
-                      $statusBadgeClass = 'bg-blue-100 text-blue-900 border-blue-300';
-                    } elseif (in_array($stLower, ['done', 'resolved', 'closed'], true)) {
+                      $statusBadgeClass = 'rc-status-pill rc-status-pill--ongoing';
+                      $tkFilterStatus = 'in progress';
+                    } elseif (in_array($stLower, ['done', 'resolved', 'closed', 'completed'], true)) {
                       $progressPct = 100;
-                      $statusBadgeClass = 'bg-green-100 text-green-900 border-green-300';
+                      $statusBadgeClass = 'rc-status-pill rc-status-pill--done';
+                      $tkFilterStatus = 'done';
                     }
                     $createdDateStr = !empty($tk['created_at']) ? date('M j, Y', strtotime($tk['created_at'])) : 'Recent';
                   ?>
-                  <div class="maintenance-track-card p-5 sm:p-6 rounded-2xl bg-[#F5F0E6] border-2 border-[#8C6D43]/40 shadow-md cursor-pointer hover:shadow-lg transition-shadow" onclick="openTenantTicketModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>)">
+                  <div class="maintenance-track-card p-5 sm:p-6 rounded-2xl cursor-pointer transition-all" data-status="<?= htmlspecialchars($tkFilterStatus) ?>" onclick="openTenantTicketModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>)">
                     <!-- Top Row: Title, Date, and Badges -->
                     <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                       <div>
-                        <h3 class="text-lg sm:text-xl font-extrabold text-[#3E2723] m-0">
+                        <h3 class="text-lg sm:text-xl font-extrabold text-[#4A3728] m-0">
                           <?= $ticketNum ?>. <?= htmlspecialchars($tk['title']) ?>
                         </h3>
                         <p class="text-xs sm:text-sm font-semibold text-[#7A6245] mt-1 mb-0">
@@ -1677,10 +1864,10 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                         </p>
                       </div>
                       <div class="flex items-center gap-2.5 flex-wrap sm:flex-nowrap">
-                        <span class="<?= $statusBadgeClass ?> border font-extrabold text-xs px-3.5 py-1.5 rounded-full shadow-sm min-w-[90px] text-center">
+                        <span class="<?= $statusBadgeClass ?> min-w-[90px] text-center">
                           <?= htmlspecialchars($tkStatus) ?>
                         </span>
-                        <span class="bg-white/90 text-[#3E2723] border border-[#8C6D43]/30 font-bold text-xs px-3.5 py-1.5 rounded-full shadow-sm min-w-[90px] text-center">
+                        <span class="bg-[#FFFDF9] text-[#4A3728] border border-[#8C6D43]/30 font-bold text-xs px-3.5 py-1 rounded-full shadow-sm min-w-[90px] text-center">
                           <?= htmlspecialchars($tkCategory) ?>
                         </span>
                       </div>
@@ -1702,6 +1889,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   <?php endforeach; ?>
                 <?php endif; ?>
               </div>
+              <div id="maintenanceTrackerFilterEmpty" class="rc-tracker-filter-empty" style="display: none;"></div>
             </div>
           </div>
         </div>
@@ -1738,10 +1926,28 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             ];
         }
 
-        $unitHeaderTitle = strtoupper(!empty($unit['unit_number']) ? $unit['unit_number'] : 'Unit 1') . ' PAYMENT';
+        $unitHeaderTitle = ucwords(strtolower(!empty($unit['unit_number']) ? $unit['unit_number'] : 'Unit 1')) . ' Payments';
         ?>
 
-        <div class="max-w-4xl mx-auto space-y-6">
+        <div class="w-full space-y-6">
+
+          <!-- Owner-Aligned Section Header with Summary Chips -->
+          <div class="dashboard-header-bar">
+            <div class="dashboard-title-group">
+              <h1><?= htmlspecialchars($unitHeaderTitle) ?></h1>
+              <p>Upload proof of payment, inspect current dues, and track landlord verification history</p>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+              <span class="owner-live-clock" style="display: inline-flex; align-items: center; gap: 6px;">
+                <span style="color: #8C6D43; font-weight: 700;">Balance:</span>
+                <strong style="color: #4A3728;">₱<?= $rentBalanceDisplay ?></strong>
+              </span>
+              <span class="owner-live-clock" style="display: inline-flex; align-items: center; gap: 6px;">
+                <span style="color: #8C6D43; font-weight: 700;">Next Due:</span>
+                <strong style="color: #4A3728;"><?= htmlspecialchars($nextDueDateDisplay) ?></strong>
+              </span>
+            </div>
+          </div>
 
           <!-- Success Alert Banner (Displayed after successful payment submission) -->
           <?php if (isset($_GET['success']) && $_GET['success'] === '1'): ?>
@@ -1785,18 +1991,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
           $isTrackerTabActive = (isset($_GET['tab']) && $_GET['tab'] === 'tracker') || (isset($_GET['success']) && $_GET['success'] === '1');
           ?>
 
-          <!-- 1. STATIC TOP HEADER CARD (Dominant Warm Card) -->
-          <div class="bg-[#FCF9F4] border-2 border-[#422B0B]/30 rounded-2xl shadow-md p-6 text-center">
-            <h1 class="text-2xl md:text-3xl font-black text-[#422B0B] tracking-wider uppercase mb-2">
-              <?= htmlspecialchars($unitHeaderTitle) ?>
-            </h1>
-            <div class="flex flex-wrap items-center justify-center gap-x-12 gap-y-2 text-sm md:text-base font-bold text-[#7A6245]">
-              <div>Rent Balance: <span class="font-black text-[#422B0B]">Php <?= $rentBalanceDisplay ?></span></div>
-              <div>Next Due Date: <span class="font-black text-[#422B0B]"><?= htmlspecialchars($nextDueDateDisplay) ?></span></div>
-            </div>
-          </div>
-
-          <!-- 2. UNIFIED PARENT FOLDER CONTAINER -->
+          <!-- 1. UNIFIED PARENT FOLDER CONTAINER -->
           <div class="maintenance-folder-shell" id="tenantPaymentsFolderShell">
 
             <!-- Top Tab Bar -->
@@ -1990,97 +2185,130 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
 
               <!-- TAB 2: PAYMENT TRACKER -->
               <div id="tabContentTracker" class="<?= !$isTrackerTabActive ? 'hidden' : '' ?>">
-                <h2 class="text-2xl md:text-3xl font-black text-[#422B0B] mb-6 tracking-wide">Payment Tracker and History</h2>
-
-                <div class="space-y-4">
-                  <?php if (!empty($allTenantPayments)): ?>
-                    <?php $itemNum = 1; foreach ($allTenantPayments as $py): ?>
-                      <?php
-                      $statusLower = strtolower((string)($py['status'] ?? ''));
-                      $displayAmount = (float)($py['amount_paid'] > 0 ? $py['amount_paid'] : ($py['amount_due'] ?? 3000.00));
-                      $cycleText = !empty($py['billing_cycle']) ? date('F Y', strtotime($py['billing_cycle'])) : 'Current';
-                      $payType = !empty($py['payment_type']) ? $py['payment_type'] : 'Rent';
-                      $submitDate = !empty($py['payment_date']) ? date('M j, Y', strtotime($py['payment_date'])) : (!empty($py['created_at']) ? date('M j, Y', strtotime($py['created_at'])) : date('M j, Y'));
-                      
-                      $refDisplay = 'N/A';
-                      if (!empty($py['payment_method']) && preg_match('/Ref:\s*([A-Za-z0-9_-]+)/i', $py['payment_method'], $m)) {
-                          $refDisplay = $m[1];
-                      } elseif (!empty($py['id'])) {
-                          $refDisplay = sprintf('0839488574%05d', $py['id']);
-                      }
-                      $dueDateFmt = !empty($py['due_date']) ? date('M j, Y', strtotime($py['due_date'])) : 'N/A';
-                      $pyPayload = [
-                          'id' => (int)($py['id'] ?? 0),
-                          'purpose' => $cycleText . ' ' . $payType,
-                          'payment_type' => $payType,
-                          'billing_cycle' => $py['billing_cycle'] ?? '',
-                          'billing_cycle_fmt' => $cycleText,
-                          'amount_paid' => (float)($py['amount_paid'] ?? 0),
-                          'amount_due' => (float)($py['amount_due'] ?? 0),
-                          'display_amount' => $displayAmount,
-                          'due_date' => $dueDateFmt,
-                          'payment_date' => $submitDate,
-                          'ref_number' => $refDisplay,
-                          'status' => $py['status'] ?? 'pending',
-                          'receipt_filename' => $py['receipt_filename'] ?? '',
-                          'verification_notes' => $py['verification_notes'] ?? '',
-                          'verified_at' => !empty($py['verified_at']) ? date('M j, Y g:i A', strtotime($py['verified_at'])) : '',
-                          'payment_method' => $py['payment_method'] ?? 'GCash / Bank Transfer',
-                      ];
-                      ?>
-                      <!-- Tracker Row Card (Clickable, Interactive Hover State) -->
-                      <div class="payment-tracker-card flex items-center justify-between p-4 md:p-5 bg-[#F5F0E6] rounded-xl border border-[#8C6D43]/40 shadow-sm hover:bg-white transition-all cursor-pointer group"
-                           role="button"
-                           tabindex="0"
-                           onclick="openTenantPaymentDetailsModal(<?= htmlspecialchars(json_encode($pyPayload), ENT_QUOTES, 'UTF-8') ?>)"
-                           onkeydown="if(event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openTenantPaymentDetailsModal(<?= htmlspecialchars(json_encode($pyPayload), ENT_QUOTES, 'UTF-8') ?>); }"
-                           title="Click to view payment details and receipt">
-                        <div>
-                          <div class="font-bold text-base md:text-lg text-[#3E2723] group-hover:text-[#2A1810] transition-colors">
-                            <?= $itemNum++ ?>. <?= htmlspecialchars($cycleText) ?> <?= htmlspecialchars($payType) ?>
-                          </div>
-                          <div class="text-xs text-[#7A6245] mt-1 font-medium">
-                            Date Submitted: <?= htmlspecialchars($submitDate) ?>
-                          </div>
-                          <div class="text-xs text-[#7A6245] mt-0.5 font-medium">
-                            Ref No.: <?= htmlspecialchars($refDisplay) ?>
-                          </div>
-                        </div>
-                        <div class="flex items-center gap-3 sm:gap-4">
-                          <div class="text-right">
-                            <div class="font-black text-base md:text-lg text-[#3E2723]">
-                              PHP <?= number_format($displayAmount, 2) ?>
-                            </div>
-                            <div>
-                              <!-- Status Badges (10% Accent Layer) -->
-                              <?php if ($statusLower === 'approved'): ?>
-                                <span class="inline-block mt-2 px-3.5 py-1 bg-[#22c55e] text-white font-black text-xs uppercase rounded shadow-sm">Verified</span>
-                              <?php elseif ($statusLower === 'pending'): ?>
-                                <span class="inline-block mt-2 px-3.5 py-1 bg-[#f59e0b] text-white font-black text-xs uppercase rounded shadow-sm">Pending</span>
-                              <?php elseif ($statusLower === 'overdue'): ?>
-                                <span class="inline-block mt-2 px-3.5 py-1 bg-[#ef4444] text-white font-black text-xs uppercase rounded shadow-sm">Overdue</span>
-                              <?php elseif ($statusLower === 'rejected'): ?>
-                                <span class="inline-block mt-2 px-3.5 py-1 bg-[#ef4444] text-white font-black text-xs uppercase rounded shadow-sm">Rejected</span>
-                              <?php else: ?>
-                                <span class="inline-block mt-2 px-3.5 py-1 bg-[#ef4444] text-white font-black text-xs uppercase rounded shadow-sm">Unpaid</span>
-                              <?php endif; ?>
-                            </div>
-                          </div>
-                          <!-- Subtle Chevron / View Details Arrow -->
-                          <div class="text-[#8C6D43] group-hover:text-[#4A3728] group-hover:translate-x-1 transition-all flex items-center justify-center pl-1" aria-hidden="true" title="View Details">
-                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7" />
-                            </svg>
-                          </div>
-                        </div>
-                      </div>
-                    <?php endforeach; ?>
-                  <?php else: ?>
-                    <div class="p-8 bg-[#F5F0E6] rounded-xl border border-[#8C6D43]/40 text-center text-[#7A6245] font-bold">
-                      No payment records found yet. Submit your payment proof above to start tracking.
+                <div class="rc-tracker-header-row">
+                  <div>
+                    <h2 class="text-xl md:text-2xl font-extrabold text-[#4A3728] m-0">Payment Tracker &amp; History</h2>
+                    <p style="margin: 3px 0 0 0; font-size: 12.5px; font-weight: 500; color: #8C6D43;">Click any row to view transaction details and receipt proof</p>
+                  </div>
+                  <div class="rc-tracker-filter-group">
+                    <label class="rc-tracker-filter-label" for="paymentTrackerStatusFilter">Status:</label>
+                    <div class="rc-tracker-filter-select-wrap">
+                      <select id="paymentTrackerStatusFilter" class="rc-tracker-filter-select" aria-label="Filter payments by status">
+                        <option value="all">All Statuses</option>
+                        <option value="verified">Verified</option>
+                        <option value="pending">Pending</option>
+                        <option value="unpaid">Unpaid</option>
+                        <option value="rejected">Rejected</option>
+                      </select>
+                      <span class="rc-tracker-filter-caret" aria-hidden="true">▼</span>
                     </div>
-                  <?php endif; ?>
+                  </div>
                 </div>
+
+                <?php if (!empty($allTenantPayments)): ?>
+                  <div id="paymentTrackerTableCard" class="rc-unified-table-card">
+                    <div class="rc-unified-table-wrap">
+                      <table class="rc-unified-table">
+                        <thead>
+                          <tr>
+                            <th>Purpose</th>
+                            <th>Date Submitted</th>
+                            <th>Method &amp; Ref No.</th>
+                            <th>Amount</th>
+                            <th style="text-align: center;">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody id="paymentTrackerTableBody">
+                          <?php $itemNum = 1; foreach ($allTenantPayments as $py): ?>
+                            <?php
+                            $statusLower = strtolower((string)($py['status'] ?? ''));
+                            $displayAmount = (float)($py['amount_paid'] > 0 ? $py['amount_paid'] : ($py['amount_due'] ?? 3000.00));
+                            $cycleText = !empty($py['billing_cycle']) ? date('F Y', strtotime($py['billing_cycle'])) : 'Current';
+                            $payType = !empty($py['payment_type']) ? $py['payment_type'] : 'Rent';
+                            $submitDate = !empty($py['payment_date']) ? date('M j, Y', strtotime($py['payment_date'])) : (!empty($py['created_at']) ? date('M j, Y', strtotime($py['created_at'])) : date('M j, Y'));
+
+                            $rawMethod = trim((string)($py['payment_method'] ?? 'GCash / Bank Transfer'));
+                            $methodLabel = $rawMethod;
+                            $refDisplay = 'N/A';
+                            if (preg_match('/^(.*?)\s*\(Ref:\s*([A-Za-z0-9_-]+)\)\s*$/i', $rawMethod, $m)) {
+                                $methodLabel = trim($m[1]) ?: $rawMethod;
+                                $refDisplay = $m[2];
+                            } elseif (!empty($py['payment_method']) && preg_match('/Ref:\s*([A-Za-z0-9_-]+)/i', $py['payment_method'], $m)) {
+                                $refDisplay = $m[1];
+                            } elseif (!empty($py['id'])) {
+                                $refDisplay = sprintf('0839488574%05d', $py['id']);
+                            }
+                            $dueDateFmt = !empty($py['due_date']) ? date('M j, Y', strtotime($py['due_date'])) : 'N/A';
+                            $pyPayload = [
+                                'id' => (int)($py['id'] ?? 0),
+                                'purpose' => $cycleText . ' ' . $payType,
+                                'payment_type' => $payType,
+                                'billing_cycle' => $py['billing_cycle'] ?? '',
+                                'billing_cycle_fmt' => $cycleText,
+                                'amount_paid' => (float)($py['amount_paid'] ?? 0),
+                                'amount_due' => (float)($py['amount_due'] ?? 0),
+                                'display_amount' => $displayAmount,
+                                'due_date' => $dueDateFmt,
+                                'payment_date' => $submitDate,
+                                'ref_number' => $refDisplay,
+                                'status' => $py['status'] ?? 'pending',
+                                'receipt_filename' => $py['receipt_filename'] ?? '',
+                                'verification_notes' => $py['verification_notes'] ?? '',
+                                'verified_at' => !empty($py['verified_at']) ? date('M j, Y g:i A', strtotime($py['verified_at'])) : '',
+                                'payment_method' => $py['payment_method'] ?? 'GCash / Bank Transfer',
+                            ];
+
+                            $pillLabel = 'Unpaid';
+                            $pillClass = 'rc-status-pill--unpaid';
+                            if ($statusLower === 'approved') {
+                              $pillLabel = 'Verified';
+                              $pillClass = 'rc-status-pill--verified';
+                            } elseif ($statusLower === 'pending') {
+                              $pillLabel = 'Pending';
+                              $pillClass = 'rc-status-pill--pending';
+                            } elseif ($statusLower === 'overdue') {
+                              $pillLabel = 'Overdue';
+                              $pillClass = 'rc-status-pill--overdue';
+                            } elseif ($statusLower === 'rejected') {
+                              $pillLabel = 'Rejected';
+                              $pillClass = 'rc-status-pill--rejected';
+                            }
+                            ?>
+                            <tr class="rc-unified-row"
+                                data-status="<?= htmlspecialchars(strtolower($pillLabel)) ?>"
+                                role="button"
+                                tabindex="0"
+                                onclick="openTenantPaymentDetailsModal(<?= htmlspecialchars(json_encode($pyPayload), ENT_QUOTES, 'UTF-8') ?>)"
+                                onkeydown="if(event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openTenantPaymentDetailsModal(<?= htmlspecialchars(json_encode($pyPayload), ENT_QUOTES, 'UTF-8') ?>); }"
+                                title="Click to view payment details and receipt">
+                              <td data-label="Purpose" style="font-weight: 800; color: #3E2723;">
+                                <?= $itemNum++ ?>. <?= htmlspecialchars($cycleText) ?> <?= htmlspecialchars($payType) ?>
+                              </td>
+                              <td data-label="Submitted" style="white-space: nowrap; color: #6E5330;">
+                                <?= htmlspecialchars($submitDate) ?>
+                              </td>
+                              <td data-label="Method & Ref">
+                                <div style="font-weight: 700; color: #4A3728; line-height: 1.3;"><?= htmlspecialchars($methodLabel) ?></div>
+                                <div style="font-size: 11.5px; color: #8C6D43; margin-top: 2px;">Ref: <?= htmlspecialchars($refDisplay) ?></div>
+                              </td>
+                              <td data-label="Amount" style="font-weight: 800; color: #3E2723; white-space: nowrap;">
+                                ₱<?= number_format($displayAmount, 2) ?>
+                              </td>
+                              <td data-label="Status" style="text-align: center; white-space: nowrap;">
+                                <span class="rc-status-pill <?= $pillClass ?>"><?= $pillLabel ?></span>
+                              </td>
+                            </tr>
+                          <?php endforeach; ?>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                <?php else: ?>
+                  <div id="paymentTrackerDefaultEmpty" style="padding: 36px 20px; background: #FAF7F2; border-radius: 14px; border: 1px dashed rgba(140, 109, 67, 0.35); text-align: center; color: #7A6245; font-weight: 700;">
+                    No payment records found yet. Submit your payment proof above to start tracking.
+                  </div>
+                <?php endif; ?>
+                <div id="paymentTrackerFilterEmpty" class="rc-tracker-filter-empty" style="display: none;"></div>
               </div>
 
             </div>
@@ -2091,15 +2319,14 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
 
       <!-- CATEGORY 4: SUBMIT GENERAL REPORT (NON-MAINTENANCE REQUESTS) -->
       <section id="tenantReport" class="app-view-section">
+        <div class="dashboard-header-bar">
+          <div class="dashboard-title-group">
+            <h1>Tenant Requests</h1>
+            <p>Submit unit customization, pet, occupant, or approval requests and track owner decisions</p>
+          </div>
+        </div>
 
-        <!-- ═══════════════════════════════════════════════════════════════════
-             REPORT AND APPROVAL REQUEST — TABBED NAVIGATION COMPONENT
-             Color Hierarchy (60-30-10 Rule):
-             • 60% Dominant (Light Beige): #E8D8B0 / #FAF5EC (Inputs, Tracker Container, Inactive Tab)
-             • 30% Secondary (Medium Brown): #B89B72 (Active Submit Tab & Submit Container)
-             • 10% Accent (Dark Brown): #4A3728 (Buttons, Headers, Progress Fill)
-             ═══════════════════════════════════════════════════════════════════ -->
-        <div class="w-full max-w-4xl mx-auto maintenance-folder-shell" id="approvalTabsContainer">
+        <div class="w-full maintenance-folder-shell" id="approvalTabsContainer">
 
           <?php
           $isReportTrackerActive = (isset($_GET['tab']) && $_GET['tab'] === 'tracker') || (isset($_GET['success']) && $_GET['success'] === 'report_submitted');
@@ -2122,7 +2349,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             <!-- Tab 2: Status Tracker -->
             <button
               type="button"
-              id="tabBtnTracker"
+              id="tabBtnReportTracker"
               role="tab"
               aria-selected="<?= $isReportTrackerActive ? 'true' : 'false' ?>"
               aria-controls="tabPaneTracker"
@@ -2284,20 +2511,34 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             <div
               id="tabPaneTracker"
               role="tabpanel"
-              aria-labelledby="tabBtnTracker"
+              aria-labelledby="tabBtnReportTracker"
               class="<?= !$isReportTrackerActive ? 'hidden' : '' ?>">
 
               <!-- Card Header -->
-              <h2 class="text-2xl md:text-3xl font-black text-[#422B0B] mb-6 tracking-wide text-center sm:text-left" style="color: #422B0B !important;">
-                Owner Approval Status Tracker and History
-              </h2>
+              <div class="rc-tracker-header-row">
+                <h2 class="text-2xl md:text-3xl font-black text-[#422B0B] m-0 tracking-wide text-center sm:text-left" style="color: #422B0B !important;">
+                  Owner Approval Status Tracker and History
+                </h2>
+                <div class="rc-tracker-filter-group">
+                  <label class="rc-tracker-filter-label" for="requestTrackerStatusFilter">Status:</label>
+                  <div class="rc-tracker-filter-select-wrap">
+                    <select id="requestTrackerStatusFilter" class="rc-tracker-filter-select" aria-label="Filter tenant requests by status">
+                      <option value="all">All Statuses</option>
+                      <option value="pending">Pending</option>
+                      <option value="approved">Approved</option>
+                      <option value="rejected">Rejected</option>
+                    </select>
+                    <span class="rc-tracker-filter-caret" aria-hidden="true">▼</span>
+                  </div>
+                </div>
+              </div>
 
             <!-- Tracker List Flex Container -->
             <div id="trackerList" class="flex flex-col gap-5">
 
               <?php if (empty($myReports)): ?>
               <!-- Default Demo/Sample Tracker Item matching the exact prompt specification -->
-              <div class="flex flex-col gap-3 rounded-2xl border-2 border-[#8C6D43]/40 bg-white/60 p-5 sm:p-6 shadow-sm">
+              <div class="request-track-card flex flex-col gap-3 rounded-2xl border border-[#8C6D43]/30 bg-[#FAF7F2] p-5 sm:p-6 shadow-sm" data-status="pending">
                 <!-- Top row: Request Title on left, White category badge on right -->
                 <div class="flex items-start justify-between gap-3 flex-wrap">
                   <h3 class="text-base sm:text-lg font-black text-[#3E2723] leading-snug m-0">
@@ -2362,8 +2603,16 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
                   'rejected' => 'Request Declined',
                   default => ucfirst($repStatus),
                 };
+                $repFilterStatus = match(true) {
+                  in_array($stLower, ['approved', 'done', 'resolved'], true) => 'approved',
+                  in_array($stLower, ['rejected', 'cancelled'], true) => 'rejected',
+                  default => 'pending',
+                };
               ?>
-              <div class="flex flex-col gap-3 rounded-2xl border-2 border-[#8C6D43]/40 bg-white/60 p-5 sm:p-6 shadow-sm">
+              <div class="request-track-card flex flex-col gap-3 rounded-2xl border border-[#8C6D43]/30 bg-[#FAF7F2] p-5 sm:p-6 shadow-sm cursor-pointer hover:bg-[#FFFDF9] transition-all"
+                   data-status="<?= htmlspecialchars($repFilterStatus) ?>"
+                   onclick="openTenantReportModal(<?= htmlspecialchars(json_encode($rep), ENT_QUOTES, 'UTF-8') ?>)"
+                   title="Click to view full request details">
                 <!-- Top row: Request Title on left, White category badge on right -->
                 <div class="flex items-start justify-between gap-3 flex-wrap">
                   <h3 class="text-base sm:text-lg font-black text-[#3E2723] leading-snug m-0">
@@ -2410,6 +2659,7 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
               <?php endif; ?>
 
             </div>
+            <div id="requestTrackerFilterEmpty" class="rc-tracker-filter-empty" style="display: none;"></div>
           </div>
         </div>
       </div>
@@ -2419,39 +2669,37 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         /**
          * switchApprovalTab:
          * Toggles the 'hidden' class between the two content sections.
-         * Sets active/inactive classes on the standardized folder tabs.
+         * Moves the active dark-brown highlight cleanly between Submit Request and Status Tracker.
          */
         function switchApprovalTab(tabName) {
-          const tabBtnSubmit = document.getElementById('tabBtnSubmit');
-          const tabBtnTracker = document.getElementById('tabBtnTracker');
+          const container = document.getElementById('approvalTabsContainer');
+          const tabBtnSubmit = (container && container.querySelector('#tabBtnSubmit')) || document.getElementById('tabBtnSubmit');
+          const tabBtnTracker = (container && container.querySelector('#tabBtnReportTracker')) || document.getElementById('tabBtnReportTracker');
           const tabPaneSubmit = document.getElementById('tabPaneSubmit');
           const tabPaneTracker = document.getElementById('tabPaneTracker');
 
           if (!tabBtnSubmit || !tabBtnTracker || !tabPaneSubmit || !tabPaneTracker) return;
 
-          if (tabName === 'submit') {
-            tabPaneSubmit.classList.remove('hidden');
-            tabPaneTracker.classList.add('hidden');
+          const isTracker = (tabName === 'tracker');
 
-            tabBtnSubmit.setAttribute('aria-selected', 'true');
-            tabBtnSubmit.className = "maintenance-folder-tab active";
+          tabPaneSubmit.classList.toggle('hidden', isTracker);
+          tabPaneTracker.classList.toggle('hidden', !isTracker);
 
-            tabBtnTracker.setAttribute('aria-selected', 'false');
-            tabBtnTracker.className = "maintenance-folder-tab";
-          } else if (tabName === 'tracker') {
-            tabPaneTracker.classList.remove('hidden');
-            tabPaneSubmit.classList.add('hidden');
+          tabBtnSubmit.classList.toggle('active', !isTracker);
+          tabBtnTracker.classList.toggle('active', isTracker);
+          tabBtnSubmit.style.background = '';
+          tabBtnSubmit.style.color = '';
+          tabBtnTracker.style.background = '';
+          tabBtnTracker.style.color = '';
 
-            tabBtnTracker.setAttribute('aria-selected', 'true');
-            tabBtnTracker.className = "maintenance-folder-tab active";
+          tabBtnSubmit.setAttribute('aria-selected', isTracker ? 'false' : 'true');
+          tabBtnTracker.setAttribute('aria-selected', isTracker ? 'true' : 'false');
 
-            tabBtnSubmit.setAttribute('aria-selected', 'false');
-            tabBtnSubmit.className = "maintenance-folder-tab";
-          }
           if (window.lucide && typeof window.lucide.createIcons === 'function') {
             window.lucide.createIcons();
           }
         }
+        window.switchApprovalTab = switchApprovalTab;
 
         /**
          * Cumulative file list & visual thumbnail preview grid for Report and Approval Request
@@ -2720,8 +2968,13 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         <!-- Verification Notification Bar inside Account Information -->
         <div id="accountInfoVerificationAlert" class="account-info-verification-alert" style="display: none; margin-bottom: 18px; opacity: 1; transition: opacity 0.5s ease, transform 0.5s ease;"></div>
 
-        <!-- Main Header -->
-        <h1 class="tararent-settings-title">TENANT PROFILE SETTINGS</h1>
+        <!-- Main Header (Aligned with Owner Portal) -->
+        <div class="dashboard-header-bar">
+          <div class="dashboard-title-group">
+            <h1>Profile &amp; Account Settings</h1>
+            <p>Manage your personal information, government ID verification, and account password</p>
+          </div>
+        </div>
 
         <div class="tararent-settings-shell">
           <!-- Left Nav Container -->
@@ -7451,6 +7704,9 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             if (window.lucide && typeof window.lucide.createIcons === 'function') {
               window.lucide.createIcons();
             }
+            if (typeof window.applyTrackerStatusFilter === 'function') {
+              window.applyTrackerStatusFilter('maintenance');
+            }
             return;
           }
           cont.innerHTML = '';
@@ -7461,17 +7717,21 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             let progressPct = 25;
             const stLower = String(tkStatus).toLowerCase();
             let statusBadgeClass = 'bg-amber-100 text-amber-900 border-amber-300';
-            if (['on-going', 'ongoing', 'assigned', 'in_progress'].includes(stLower)) {
+            let tkFilterStatus = 'pending';
+            if (['on-going', 'ongoing', 'assigned', 'in_progress', 'in progress'].includes(stLower)) {
               progressPct = 65;
               statusBadgeClass = 'bg-blue-100 text-blue-900 border-blue-300';
-            } else if (['done', 'resolved', 'closed'].includes(stLower)) {
+              tkFilterStatus = 'in progress';
+            } else if (['done', 'resolved', 'closed', 'completed'].includes(stLower)) {
               progressPct = 100;
               statusBadgeClass = 'bg-green-100 text-green-900 border-green-300';
+              tkFilterStatus = 'done';
             }
             const dateStr = tk.created_at ? new Date(tk.created_at.replace(' ', 'T')).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'Recent';
             
             const card = document.createElement('div');
             card.className = 'maintenance-track-card p-5 sm:p-6 rounded-2xl bg-[#F5F0E6] border-2 border-[#8C6D43]/40 shadow-md cursor-pointer hover:shadow-lg transition-shadow';
+            card.dataset.status = tkFilterStatus;
             card.onclick = () => openTenantTicketModal(tk);
             
             card.innerHTML = `
@@ -7507,6 +7767,9 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
             `;
             cont.appendChild(card);
           });
+          if (typeof window.applyTrackerStatusFilter === 'function') {
+            window.applyTrackerStatusFilter('maintenance');
+          }
           if (window.lucide && typeof window.lucide.createIcons === 'function') {
             window.lucide.createIcons();
           }
@@ -8937,6 +9200,175 @@ $myTotalMonthlyRent = (float)$unit['monthly_rent'] + $myAdditionalFee;
         });
       }
     })();
+
+    (function initTenantLiveGreetingClock() {
+      const greetingEl = document.getElementById('tenantGreetingPrefix');
+      const clockEl = document.getElementById('tenantLiveDateTime');
+      if (!greetingEl && !clockEl) return;
+
+      const updateClock = () => {
+        const now = new Date();
+        const hrParts = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Manila',
+          hour: 'numeric',
+          hour12: false
+        }).formatToParts(now);
+        const hrPart = hrParts.find(p => p.type === 'hour');
+        const hour = hrPart ? (parseInt(hrPart.value, 10) % 24) : now.getHours();
+
+        if (greetingEl) {
+          greetingEl.textContent = (hour >= 5 && hour < 12)
+            ? 'Good Morning'
+            : ((hour >= 12 && hour < 18) ? 'Good Afternoon' : 'Good Evening');
+        }
+        if (clockEl) {
+          const datePart = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Manila',
+            weekday: 'long',
+            month: 'long',
+            day: 'numeric',
+            year: 'numeric'
+          }).format(now);
+          const timePart = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Manila',
+            hour: 'numeric',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: true
+          }).format(now);
+          clockEl.textContent = `${datePart} \u2022 ${timePart}`;
+        }
+      };
+
+      updateClock();
+      setInterval(updateClock, 1000);
+    })();
+
+    (function initMobileSidebarCloseButton() {
+      const injectCloseBtn = () => {
+        const header = document.querySelector('#appSidebar .sidebar-top-header');
+        if (!header || document.getElementById('mobileSidebarCloseBtn')) return;
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.id = 'mobileSidebarCloseBtn';
+        closeBtn.className = 'mobile-sidebar-close-btn';
+        closeBtn.setAttribute('aria-label', 'Close Navigation Menu');
+        closeBtn.setAttribute('title', 'Close Menu');
+        closeBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="pointer-events: none;"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
+        closeBtn.addEventListener('click', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (typeof window.closeSidebarMobile === 'function') {
+            window.closeSidebarMobile();
+          } else {
+            const sb = document.getElementById('appSidebar');
+            const overlay = document.querySelector('.sidebar-overlay');
+            if (sb) sb.classList.remove('mobile-open');
+            if (overlay) {
+              overlay.classList.remove('active');
+              overlay.style.display = 'none';
+              overlay.style.pointerEvents = 'none';
+            }
+          }
+        });
+        header.appendChild(closeBtn);
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectCloseBtn);
+      } else {
+        injectCloseBtn();
+      }
+    })();
+
+    (function initTrackerStatusFilters() {
+      const trackerConfigs = {
+        payment: {
+          selectId: 'paymentTrackerStatusFilter',
+          containerId: 'paymentTrackerTableCard',
+          itemSelector: '#paymentTrackerTableBody .rc-unified-row',
+          defaultEmptyId: 'paymentTrackerDefaultEmpty',
+          emptyId: 'paymentTrackerFilterEmpty',
+          noun: 'payment records'
+        },
+        maintenance: {
+          selectId: 'maintenanceTrackerStatusFilter',
+          containerId: 'ticketHistoryContainer',
+          itemSelector: '#ticketHistoryContainer .maintenance-track-card',
+          emptyId: 'maintenanceTrackerFilterEmpty',
+          noun: 'maintenance requests'
+        },
+        request: {
+          selectId: 'requestTrackerStatusFilter',
+          containerId: 'trackerList',
+          itemSelector: '#trackerList .request-track-card',
+          emptyId: 'requestTrackerFilterEmpty',
+          noun: 'requests'
+        }
+      };
+
+      const applyTrackerStatusFilter = (key) => {
+        const cfg = trackerConfigs[key];
+        if (!cfg) return;
+        const selectEl = document.getElementById(cfg.selectId);
+        const containerEl = document.getElementById(cfg.containerId);
+        const emptyEl = document.getElementById(cfg.emptyId);
+        const defaultEmptyEl = cfg.defaultEmptyId ? document.getElementById(cfg.defaultEmptyId) : null;
+        if (!selectEl) return;
+
+        const targetStatus = String(selectEl.value || 'all').toLowerCase().trim();
+        const selectedOption = selectEl.options[selectEl.selectedIndex];
+        const selectedLabel = selectedOption ? selectedOption.text : targetStatus;
+        const items = document.querySelectorAll(cfg.itemSelector);
+        let visibleCount = 0;
+
+        items.forEach((item) => {
+          const itemStatus = String(item.dataset.status || '').toLowerCase().trim();
+          const matches = (targetStatus === 'all' || itemStatus === targetStatus);
+          item.style.display = matches ? '' : 'none';
+          if (matches) visibleCount++;
+        });
+
+        if (targetStatus === 'all') {
+          if (containerEl) containerEl.style.display = '';
+          if (defaultEmptyEl) defaultEmptyEl.style.display = '';
+          if (emptyEl) emptyEl.style.display = 'none';
+          return;
+        }
+
+        if (visibleCount === 0) {
+          if (containerEl) containerEl.style.display = 'none';
+          if (defaultEmptyEl) defaultEmptyEl.style.display = 'none';
+          if (emptyEl) {
+            emptyEl.textContent = `No ${cfg.noun} found with status "${selectedLabel}".`;
+            emptyEl.style.display = 'block';
+          }
+        } else {
+          if (containerEl) containerEl.style.display = '';
+          if (defaultEmptyEl) defaultEmptyEl.style.display = 'none';
+          if (emptyEl) emptyEl.style.display = 'none';
+        }
+      };
+
+      window.applyTrackerStatusFilter = applyTrackerStatusFilter;
+
+      const bindFilters = () => {
+        Object.keys(trackerConfigs).forEach((key) => {
+          const selectEl = document.getElementById(trackerConfigs[key].selectId);
+          if (!selectEl || selectEl.dataset.filterBound === '1') return;
+          selectEl.dataset.filterBound = '1';
+          selectEl.addEventListener('change', () => applyTrackerStatusFilter(key));
+        });
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bindFilters);
+      } else {
+        bindFilters();
+      }
+    })();
   </script>
+  <?php require_once __DIR__ . '/includes/session_guard.php'; ?>
 </body>
 </html>

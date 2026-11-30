@@ -37,13 +37,9 @@ try {
         // 1. Landlord Manual Review: Approve or Reject Payment Receipt
         // ---------------------------------------------------------------------
         if ($action === 'verify_payment' || $action === 'review_payment') {
-            if (!Auth::isLandlord()) {
-                http_response_code(403);
-                echo json_encode([
-                    'status' => 'error',
-                    'message' => 'Unauthorized: Only the landlord can review and verify payment receipts.'
-                ]);
-                exit;
+            Auth::requireAuthJson('landlord');
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
             }
 
             $paymentId = (int)($input['payment_id'] ?? 0);
@@ -273,6 +269,9 @@ try {
         if ($action === 'upload_receipt') {
             AccessControl::requireVerifiedTenantJson($pdo);
             $tenantUser = Auth::user();
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
             $tenantId = (int)$tenantUser['id'];
 
             $targetPaymentId = (int)($_POST['payment_id'] ?? 0);
@@ -314,8 +313,10 @@ try {
                 }
 
                 $safeName = sprintf(
-                    'receipt_%s_%s.%s',
+                    'receipt_u%d_%s_%s_%s.%s',
+                    $tenantId,
                     str_replace('-', '', $billingCycle),
+                    (string)time(),
                     bin2hex(random_bytes(6)),
                     $ext
                 );
@@ -330,90 +331,102 @@ try {
                 $savedFilename = $publicReceiptUrl;
             }
 
-            // Identify specific payment obligation: by ID, payment type, or billing cycle
-            $existing = null;
-            if ($targetPaymentId > 0) {
-                $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE id = :id AND tenant_id = :tid LIMIT 1");
-                $checkStmt->execute([':id' => $targetPaymentId, ':tid' => $tenantId]);
-                $existing = $checkStmt->fetch();
-            } elseif (!empty($paymentTypeInput)) {
-                $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE tenant_id = :tid AND payment_type = :ptype AND status IN ('unpaid', 'rejected', 'overdue', 'pending') ORDER BY id DESC LIMIT 1");
-                $checkStmt->execute([':tid' => $tenantId, ':ptype' => $paymentTypeInput]);
-                $existing = $checkStmt->fetch();
-            } else {
-                $checkStmt = $pdo->prepare("
-                    SELECT * 
-                    FROM payments 
-                    WHERE tenant_id = :tid 
-                      AND (billing_cycle = :cycle OR status IN ('unpaid', 'rejected', 'overdue')) 
-                    ORDER BY id DESC LIMIT 1
-                ");
-                $checkStmt->execute([':cycle' => $billingCycle, ':tid' => $tenantId]);
-                $existing = $checkStmt->fetch();
-            }
-
-            if ($existing) {
-                if ($existing['status'] === 'pending_setup') {
-                    http_response_code(422);
-                    echo json_encode([
-                        'status' => 'error',
-                        'message' => 'Your rent details are being configured by the Owner. Payment submission is disabled until rent configuration is completed.'
-                    ]);
-                    exit;
+            // Identify and update/insert payment obligation inside a database transaction
+            $pdo->beginTransaction();
+            try {
+                $existing = null;
+                if ($targetPaymentId > 0) {
+                    $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE id = :id AND tenant_id = :tid LIMIT 1 FOR UPDATE");
+                    $checkStmt->execute([':id' => $targetPaymentId, ':tid' => $tenantId]);
+                    $existing = $checkStmt->fetch();
+                } elseif (!empty($paymentTypeInput)) {
+                    $checkStmt = $pdo->prepare("SELECT * FROM payments WHERE tenant_id = :tid AND payment_type = :ptype AND status IN ('unpaid', 'rejected', 'overdue', 'pending') ORDER BY id DESC LIMIT 1 FOR UPDATE");
+                    $checkStmt->execute([':tid' => $tenantId, ':ptype' => $paymentTypeInput]);
+                    $existing = $checkStmt->fetch();
+                } else {
+                    $checkStmt = $pdo->prepare("
+                        SELECT * 
+                        FROM payments 
+                        WHERE tenant_id = :tid 
+                          AND (billing_cycle = :cycle OR status IN ('unpaid', 'rejected', 'overdue')) 
+                        ORDER BY id DESC LIMIT 1
+                        FOR UPDATE
+                    ");
+                    $checkStmt->execute([':cycle' => $billingCycle, ':tid' => $tenantId]);
+                    $existing = $checkStmt->fetch();
                 }
 
-                // When uploading or re-uploading receipt, set status to pending review
-                $updateStmt = $pdo->prepare("
-                    UPDATE payments 
-                    SET amount_paid = :paid,
-                        payment_date = CURRENT_DATE,
-                        status = 'pending',
-                        receipt_filename = COALESCE(:receipt, receipt_filename),
-                        payment_method = :method,
-                        billing_cycle = COALESCE(billing_cycle, :cycle),
-                        verified_by_landlord = FALSE,
-                        verification_notes = NULL,
-                        verified_at = NULL
-                    WHERE id = :id
-                ");
-                $updateStmt->execute([
-                    ':paid' => $amountPaid,
-                    ':receipt' => $savedFilename,
-                    ':method' => $paymentMethod,
-                    ':cycle' => $billingCycle,
-                    ':id' => $existing['id']
-                ]);
-                $paymentId = (int)$existing['id'];
-                $paymentType = $existing['payment_type'] ?? 'Rent';
-            } else {
-                $paymentType = !empty($paymentTypeInput) ? $paymentTypeInput : 'Rent';
-                $unitId = $tenantUser && isset($tenantUser['unit_id']) ? (int)$tenantUser['unit_id'] : 1;
-                $unitRentStmt = $pdo->prepare("SELECT monthly_rent FROM units WHERE id = :uid LIMIT 1");
-                $unitRentStmt->execute([':uid' => $unitId]);
-                $unitRow = $unitRentStmt->fetch();
-                $amountDue = $unitRow ? (float)$unitRow['monthly_rent'] : 3000.00;
+                if ($existing) {
+                    if ($existing['status'] === 'pending_setup') {
+                        $pdo->rollBack();
+                        http_response_code(422);
+                        echo json_encode([
+                            'status' => 'error',
+                            'message' => 'Your rent details are being configured by the Owner. Payment submission is disabled until rent configuration is completed.'
+                        ]);
+                        exit;
+                    }
 
-                $billingDay = TenantService::resolveBillingDay($tenantUser['move_in_date'] ?? null);
-                $computedDueDate = TenantService::computeDueDateForCycle($billingCycle, $billingDay);
+                    // When uploading or re-uploading receipt, set status to pending review
+                    $updateStmt = $pdo->prepare("
+                        UPDATE payments 
+                        SET amount_paid = :paid,
+                            payment_date = CURRENT_DATE,
+                            status = 'pending',
+                            receipt_filename = COALESCE(:receipt, receipt_filename),
+                            payment_method = :method,
+                            billing_cycle = COALESCE(billing_cycle, :cycle),
+                            verified_by_landlord = FALSE,
+                            verification_notes = NULL,
+                            verified_at = NULL
+                        WHERE id = :id
+                    ");
+                    $updateStmt->execute([
+                        ':paid' => $amountPaid,
+                        ':receipt' => $savedFilename,
+                        ':method' => $paymentMethod,
+                        ':cycle' => $billingCycle,
+                        ':id' => $existing['id']
+                    ]);
+                    $paymentId = (int)$existing['id'];
+                    $paymentType = $existing['payment_type'] ?? 'Rent';
+                } else {
+                    $paymentType = !empty($paymentTypeInput) ? $paymentTypeInput : 'Rent';
+                    $unitId = $tenantUser && isset($tenantUser['unit_id']) ? (int)$tenantUser['unit_id'] : 1;
+                    $unitRentStmt = $pdo->prepare("SELECT monthly_rent FROM units WHERE id = :uid LIMIT 1");
+                    $unitRentStmt->execute([':uid' => $unitId]);
+                    $unitRow = $unitRentStmt->fetch();
+                    $amountDue = $unitRow ? (float)$unitRow['monthly_rent'] : 3000.00;
 
-                $insertStmt = $pdo->prepare("
-                    INSERT INTO payments 
-                        (tenant_id, unit_id, payment_type, billing_cycle, due_date, amount_due, amount_paid, payment_date, status, payment_method, receipt_filename, verified_by_landlord, created_at)
-                    VALUES 
-                        (:tenant_id, :unit_id, :ptype, :cycle, :due_date, :due, :paid, CURRENT_DATE, 'pending', :method, :receipt, FALSE, NOW())
-                ");
-                $insertStmt->execute([
-                    ':tenant_id' => $tenantId,
-                    ':unit_id' => $unitId,
-                    ':ptype' => $paymentType,
-                    ':cycle' => $billingCycle,
-                    ':due_date' => $computedDueDate,
-                    ':due' => $amountDue,
-                    ':paid' => $amountPaid,
-                    ':method' => $paymentMethod,
-                    ':receipt' => $savedFilename
-                ]);
-                $paymentId = (int)$pdo->lastInsertId();
+                    $billingDay = TenantService::resolveBillingDay($tenantUser['move_in_date'] ?? null);
+                    $computedDueDate = TenantService::computeDueDateForCycle($billingCycle, $billingDay);
+
+                    $insertStmt = $pdo->prepare("
+                        INSERT INTO payments 
+                            (tenant_id, unit_id, payment_type, billing_cycle, due_date, amount_due, amount_paid, payment_date, status, payment_method, receipt_filename, verified_by_landlord, created_at)
+                        VALUES 
+                            (:tenant_id, :unit_id, :ptype, :cycle, :due_date, :due, :paid, CURRENT_DATE, 'pending', :method, :receipt, FALSE, NOW())
+                    ");
+                    $insertStmt->execute([
+                        ':tenant_id' => $tenantId,
+                        ':unit_id' => $unitId,
+                        ':ptype' => $paymentType,
+                        ':cycle' => $billingCycle,
+                        ':due_date' => $computedDueDate,
+                        ':due' => $amountDue,
+                        ':paid' => $amountPaid,
+                        ':method' => $paymentMethod,
+                        ':receipt' => $savedFilename
+                    ]);
+                    $paymentId = (int)$pdo->lastInsertId();
+                }
+
+                $pdo->commit();
+            } catch (Throwable $txErr) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $txErr;
             }
 
             // Retrieve fresh payment details for exact notification display
@@ -477,13 +490,9 @@ try {
         // 3. Admin / Landlord: Configure Placeholder Rent Record
         // ---------------------------------------------------------------------
         if ($action === 'configure_rent') {
-            if (!Auth::isLandlord()) {
-                http_response_code(403);
-                echo json_encode([
-                    'status' => 'error',
-                    'message' => 'Unauthorized: Only the landlord can configure rent records.'
-                ]);
-                exit;
+            Auth::requireAuthJson('landlord');
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
             }
 
             $paymentId = (int)($input['payment_id'] ?? 0);
@@ -673,7 +682,11 @@ try {
     }
 
     if ($requestMethod === 'GET') {
+        Auth::requireAuthJson();
         $currentUser = Auth::user();
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         $singleId = isset($_GET['id']) ? (int)$_GET['id'] : 0;
 
         if ($singleId > 0) {

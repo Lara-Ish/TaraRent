@@ -222,17 +222,31 @@ class AccessControl
      */
     public static function requireVerifiedTenantJson(PDO $pdo, ?array $currentUser = null): array
     {
-        $sessionUser = $currentUser ?? Auth::user();
-        $userId = (int)($sessionUser['id'] ?? 0);
-
-        if ($userId <= 0 || !Auth::check()) {
+        if (!Auth::check() || (int)($_SESSION['user_id'] ?? 0) <= 0) {
+            $reason = Auth::getTerminationReason();
+            $code = match ($reason) {
+                'session_replaced' => 'SESSION_REPLACED',
+                'inactivity'       => 'INACTIVITY_TIMEOUT',
+                'deactivated'      => 'ACCOUNT_DEACTIVATED',
+                default            => 'UNAUTHORIZED',
+            };
+            $msg = match ($reason) {
+                'session_replaced' => 'You have been logged out because your account was signed in on another device.',
+                'inactivity'       => 'You were logged out due to inactivity.',
+                'deactivated'      => 'This account has been deactivated or removed by property management.',
+                default            => 'Unauthorized: Please sign in to perform this action.',
+            };
             http_response_code(401);
             echo json_encode([
-                'status' => 'error',
-                'message' => 'Unauthorized: Please sign in to perform this action.',
+                'status'   => 'error',
+                'code'     => $code,
+                'message'  => $msg,
+                'redirect' => Auth::getLoginRedirectUrl(),
             ]);
             exit;
         }
+        $sessionUser = $currentUser ?? Auth::user();
+        $userId = (int)($sessionUser['id'] ?? 0);
 
         $status = self::getTenantStatus($pdo, $userId);
         if (!$status['found']) {

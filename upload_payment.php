@@ -27,6 +27,9 @@ if (!class_exists('Auth') || !Auth::check()) {
 $currentUser = Auth::user();
 $tenantId = (int)($currentUser['id'] ?? 0);
 $unitId = !empty($currentUser['unit_id']) ? (int)$currentUser['unit_id'] : null;
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     header('Location: tenant_portal.php?section=tenantPayments');
@@ -99,7 +102,7 @@ if (function_exists('finfo_open')) {
 
 // 4. Upload Directly to Supabase Storage via REST API
 $timestamp = time();
-$safeName = "receipt_{$tenantId}_{$timestamp}_" . bin2hex(random_bytes(4)) . ".{$origExt}";
+$safeName = "receipt_u{$tenantId}_{$timestamp}_" . bin2hex(random_bytes(6)) . ".{$origExt}";
 $publicReceiptUrl = uploadToSupabaseStorage($file['tmp_name'], $safeName, 'receipts');
 
 if ($publicReceiptUrl === false) {
@@ -121,55 +124,66 @@ if ($unitId !== null && $unitId > 0) {
     }
 }
 
-// 5. Insert Record with Absolute Public Supabase URL
-$insertStmt = $pdo->prepare("
-    INSERT INTO payments (
-        tenant_id,
-        unit_id,
-        payment_type,
-        billing_cycle,
-        due_date,
-        base_rent_amount,
-        additional_space_fee,
-        amount_due,
-        amount_paid,
-        payment_date,
-        status,
-        payment_method,
-        receipt_filename,
-        verified_by_landlord,
-        created_at
-    ) VALUES (
-        :tenant_id,
-        :unit_id,
-        :payment_type,
-        :billing_cycle,
-        :due_date,
-        :base_rent_amount,
-        0.00,
-        :amount_due,
-        :amount_paid,
-        CURRENT_DATE,
-        'pending',
-        :payment_method,
-        :receipt_filename,
-        FALSE,
-        NOW()
-    )
-");
+// 5. Insert Record with Absolute Public Supabase URL inside a Transaction
+$pdo->beginTransaction();
+try {
+    $insertStmt = $pdo->prepare("
+        INSERT INTO payments (
+            tenant_id,
+            unit_id,
+            payment_type,
+            billing_cycle,
+            due_date,
+            base_rent_amount,
+            additional_space_fee,
+            amount_due,
+            amount_paid,
+            payment_date,
+            status,
+            payment_method,
+            receipt_filename,
+            verified_by_landlord,
+            created_at
+        ) VALUES (
+            :tenant_id,
+            :unit_id,
+            :payment_type,
+            :billing_cycle,
+            :due_date,
+            :base_rent_amount,
+            0.00,
+            :amount_due,
+            :amount_paid,
+            CURRENT_DATE,
+            'pending',
+            :payment_method,
+            :receipt_filename,
+            FALSE,
+            NOW()
+        )
+    ");
 
-$insertStmt->execute([
-    ':tenant_id'         => $tenantId,
-    ':unit_id'           => $unitId,
-    ':payment_type'      => $paymentType,
-    ':billing_cycle'     => $billingCycle,
-    ':due_date'          => $computedDueDate,
-    ':base_rent_amount'  => $baseRent,
-    ':amount_due'        => $baseRent,
-    ':amount_paid'       => $amountPaid,
-    ':payment_method'    => $paymentMethod,
-    ':receipt_filename'  => $publicReceiptUrl
-]);
+    $insertStmt->execute([
+        ':tenant_id'         => $tenantId,
+        ':unit_id'           => $unitId,
+        ':payment_type'      => $paymentType,
+        ':billing_cycle'     => $billingCycle,
+        ':due_date'          => $computedDueDate,
+        ':base_rent_amount'  => $baseRent,
+        ':amount_due'        => $baseRent,
+        ':amount_paid'       => $amountPaid,
+        ':payment_method'    => $paymentMethod,
+        ':receipt_filename'  => $publicReceiptUrl
+    ]);
+    $pdo->commit();
+} catch (Throwable $txErr) {
+    if ($pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    error_log('[upload_payment.php] DB error: ' . $txErr->getMessage());
+    header('Location: tenant_portal.php?section=tenantPayments&error=db_error');
+    exit;
+}
 
 // 6. Notify Landlord
 try {

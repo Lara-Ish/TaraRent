@@ -22,10 +22,9 @@ if ($requestMethod === 'OPTIONS') {
     exit;
 }
 
-if (!Auth::check()) {
-    http_response_code(401);
-    echo json_encode(['status' => 'error', 'message' => 'Authentication required.']);
-    exit;
+Auth::requireAuthJson();
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
 }
 
 $pdo = Database::getConnection();

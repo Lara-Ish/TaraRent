@@ -21,6 +21,9 @@ $pdo = Database::getConnection();
 
 // Fetch current authenticated landlord user
 $user = Auth::user();
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 if ($user && isset($user['id'])) {
     $userStmt = $pdo->prepare("SELECT * FROM users WHERE id = :id LIMIT 1");
     $userStmt->execute([':id' => $user['id']]);
@@ -134,6 +137,32 @@ foreach ($units as $u) {
     $unitsWithTenants[$uId]['card_state'] = 'available';
     $unitsWithTenants[$uId]['tenants'] = [];
 }
+function resolveDirectoryTenantAvatarUrl(?string $rawPic): string {
+    $pic = trim((string)($rawPic ?? ''));
+    if ($pic === '') {
+        return '';
+    }
+    if (str_starts_with($pic, 'http://') || str_starts_with($pic, 'https://') || str_starts_with($pic, 'data:image/')) {
+        return $pic;
+    }
+    $clean = ltrim(str_replace('\\', '/', $pic), '/');
+    $clean = preg_replace('/^\.\//', '', $clean);
+    $clean = preg_replace('/^RentConnect\//i', '', $clean);
+    $pathOnly = preg_replace('/[?#].*$/', '', $clean);
+
+    if ($pathOnly !== '' && is_file(__DIR__ . '/' . $pathOnly)) {
+        return $clean;
+    }
+    if ($pathOnly !== '' && is_file(__DIR__ . '/uploads/' . $pathOnly)) {
+        return 'uploads/' . $clean;
+    }
+    $baseName = basename($pathOnly);
+    if ($baseName !== '' && $baseName !== '.' && is_file(__DIR__ . '/uploads/avatars/' . $baseName)) {
+        return 'uploads/avatars/' . $baseName . substr($clean, strlen($pathOnly));
+    }
+    return '';
+}
+
 foreach ($allTenants as $t) {
     $uId = (int)($t['unit_id'] ?? 0);
     $tId = (int)$t['id'];
@@ -144,21 +173,7 @@ foreach ($allTenants as $t) {
     $rawVStatus = strtolower(trim((string)($t['verification_status'] ?? 'unverified')));
     $t['is_verified'] = (filter_var($t['is_verified'] ?? false, FILTER_VALIDATE_BOOLEAN) && $rawVStatus === 'verified') ? 1 : 0;
 
-    $resolvedAvatar = '';
-    $rawPic = trim((string)($t['profile_picture'] ?? ''));
-    if ($rawPic !== '') {
-        if (str_starts_with($rawPic, 'http://') || str_starts_with($rawPic, 'https://')) {
-            $resolvedAvatar = $rawPic;
-        } else {
-            $cleanPic = ltrim(str_replace('\\', '/', $rawPic), '/');
-            if ($cleanPic !== '' && is_file(__DIR__ . '/' . $cleanPic)) {
-                $resolvedAvatar = $cleanPic;
-            } elseif (is_file(__DIR__ . '/uploads/avatars/' . basename($cleanPic))) {
-                $resolvedAvatar = 'uploads/avatars/' . basename($cleanPic);
-            }
-        }
-    }
-    $t['avatar_url'] = $resolvedAvatar;
+    $t['avatar_url'] = resolveDirectoryTenantAvatarUrl($t['profile_picture'] ?? null);
 
     // Resolve uploaded Valid ID image path if tenant is verified
     $resolvedIdUrl = '';
@@ -310,6 +325,10 @@ try {
     ");
     if ($archivedTenantsStmt) {
         $archivedTenantsList = $archivedTenantsStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($archivedTenantsList as &$archivedRow) {
+            $archivedRow['avatar_url'] = resolveDirectoryTenantAvatarUrl($archivedRow['profile_picture'] ?? null);
+        }
+        unset($archivedRow);
     }
 } catch (Exception $e) {
     error_log("Failed to load initial archived tenants list: " . $e->getMessage());
@@ -336,8 +355,8 @@ try {
   <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Claymorphism Base & Owner Warm Cream/Gold Design System -->
-  <link rel="stylesheet" href="assets/css/claymorphism.css">
-  <link rel="stylesheet" href="assets/css/admin_theme.css?v=20261112c">
+  <link rel="stylesheet" href="assets/css/claymorphism.css?v=20261130d">
+  <link rel="stylesheet" href="assets/css/admin_theme.css?v=20261130d">
 
   <!-- Icons, Charts & Shared Sidebar Controller -->
   <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
@@ -1277,7 +1296,11 @@ try {
         <style>
           /* Scoped 60-30-10 Warm Claymorphic Owner & BA Styles (#sectionAnalytics only) */
           #sectionAnalytics .owner-welcome-bar {
-            display: block;
+            display: flex;
+            align-items: flex-end;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 12px 24px;
             margin-bottom: 20px;
           }
           #sectionAnalytics .owner-welcome-title {
@@ -1292,6 +1315,17 @@ try {
             font-size: 13.5px;
             font-weight: 500;
             color: #8C6D43;
+          }
+          #sectionAnalytics .owner-live-clock {
+            font-size: 13px;
+            font-weight: 700;
+            color: #7A5C38;
+            background: #F5F0E6;
+            border: 1px solid rgba(140, 109, 67, 0.3);
+            border-radius: 10px;
+            padding: 7px 14px;
+            white-space: nowrap;
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
           }
 
           /* Pillar 4: Recommended Actions for Today Banner */
@@ -1539,6 +1573,7 @@ try {
             grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 24px;
             margin-bottom: 28px;
+            align-items: stretch;
           }
           #sectionAnalytics .ba-two-col-grid > * {
             min-width: 0;
@@ -1552,13 +1587,86 @@ try {
             display: flex;
             flex-direction: column;
             gap: 16px;
+            box-sizing: border-box;
+            transition: gap 0.32s cubic-bezier(0.4, 0, 0.2, 1);
           }
           #sectionAnalytics .ba-card-head {
             display: flex;
             align-items: flex-start;
             justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 10px;
+            flex-wrap: nowrap;
+            gap: 12px;
+            box-sizing: border-box;
+          }
+          #sectionAnalytics .ba-card-head > div:first-child {
+            min-width: 0;
+            flex: 1;
+          }
+          #sectionAnalytics .ba-card-head-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            flex-shrink: 0;
+            margin-left: auto;
+          }
+          #sectionAnalytics .ba-chart-toggle-btn {
+            width: 32px;
+            height: 32px;
+            border-radius: 9999px;
+            border: 1px solid rgba(140, 109, 67, 0.34);
+            background: rgba(255, 253, 249, 0.92);
+            color: #4A3728;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            flex-shrink: 0;
+            box-shadow: 0 2px 6px rgba(74, 55, 40, 0.12);
+            transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+          }
+          #sectionAnalytics .ba-chart-toggle-btn:hover {
+            background: #E8D8B0;
+            border-color: #8C6D43;
+            color: #3E2723;
+            box-shadow: 0 4px 10px rgba(74, 55, 40, 0.2);
+          }
+          #sectionAnalytics .ba-chart-toggle-btn .ba-toggle-chevron {
+            width: 17px;
+            height: 17px;
+            transition: transform 0.3s ease;
+            pointer-events: none;
+          }
+          #sectionAnalytics .ba-card.is-collapsed {
+            gap: 0;
+            align-self: start;
+          }
+          #sectionAnalytics .ba-card.is-collapsed .ba-chart-toggle-btn .ba-toggle-chevron {
+            transform: rotate(180deg);
+          }
+          #sectionAnalytics .ba-card-collapsible {
+            flex: 1;
+            display: grid;
+            grid-template-rows: 1fr;
+            opacity: 1;
+            pointer-events: auto;
+            transition: grid-template-rows 0.32s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s ease;
+          }
+          #sectionAnalytics .ba-card-collapsible-inner {
+            overflow: hidden;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+          }
+          #sectionAnalytics .ba-card-collapsible-inner .revenue-chart-stage,
+          #sectionAnalytics .ba-card-collapsible-inner .ba-chart-box {
+            flex: 1;
+          }
+          #sectionAnalytics .ba-card.is-collapsed .ba-card-collapsible {
+            flex: 0 0 auto;
+            grid-template-rows: 0fr;
+            opacity: 0;
+            pointer-events: none;
           }
           #sectionAnalytics .ba-card-title {
             margin: 0;
@@ -1736,56 +1844,86 @@ try {
             font-weight: 600;
           }
 
-          /* Unified 6-Card Non-Redundant KPI Grid (3x2 Desktop, 2x3 Tablet, 1-Col Mobile) */
+          /* Unified 4-Card KPI Grid (4x1 Desktop, 2x2 Tablet, 1-Col Mobile) */
           #sectionAnalytics .ba-unified-kpi-grid {
             display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-columns: repeat(4, minmax(0, 1fr));
             gap: 20px;
             margin-bottom: 26px;
+            align-items: stretch;
           }
           #sectionAnalytics .ba-unified-kpi-grid > * {
             min-width: 0;
           }
-          @media (max-width: 1024px) {
+          #sectionAnalytics .ba-unified-kpi-grid .kpi-card {
+            justify-content: space-between;
+          }
+          #sectionAnalytics .ba-unified-kpi-grid .kpi-value {
+            font-size: clamp(1.38rem, 1.85vw, 1.95rem);
+          }
+          @media (max-width: 1180px) {
             #sectionAnalytics .ba-unified-kpi-grid {
               grid-template-columns: repeat(2, minmax(0, 1fr));
             }
+          }
+          @media (max-width: 1024px) {
             #sectionAnalytics .ba-two-col-grid {
               grid-template-columns: 1fr;
+            }
+            #sectionAnalytics .ba-descriptive-grid {
+              grid-template-columns: repeat(2, minmax(0, 1fr));
             }
           }
           @media (max-width: 640px) {
             #sectionAnalytics .ba-unified-kpi-grid,
+            #sectionAnalytics .ba-descriptive-grid,
             #sectionAnalytics .ba-forecast-breakdown {
               grid-template-columns: 1fr;
+            }
+            #sectionAnalytics .owner-live-clock {
+              white-space: normal;
+              width: 100%;
+              text-align: center;
+              font-size: 12px;
+            }
+            #sectionAnalytics .ba-card {
+              padding: 18px 16px;
+              border-radius: 20px;
+            }
+            #sectionAnalytics .ba-card-head {
+              flex-wrap: wrap;
+              gap: 10px;
+            }
+            #sectionAnalytics .ba-chart-box {
+              min-height: 220px;
+              width: 100%;
             }
           }
         </style>
 
-        <!-- Clean Header (No Duplicate Shortcut Buttons) -->
+        <?php
+          $ownerFullName = trim((string)($user['name'] ?? 'Owner'));
+          $ownerNameParts = preg_split('/\s+/', $ownerFullName);
+          $ownerFirstName = !empty($ownerNameParts[0]) ? $ownerNameParts[0] : 'Owner';
+          $ownerManilaNow = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+          $ownerHour = (int)$ownerManilaNow->format('G');
+          $ownerGreetingText = ($ownerHour >= 5 && $ownerHour < 12)
+            ? 'Good Morning'
+            : (($ownerHour >= 12 && $ownerHour < 18) ? 'Good Afternoon' : 'Good Evening');
+          $ownerClockDisplay = $ownerManilaNow->format('l, F j, Y') . ' • ' . $ownerManilaNow->format('g:i:s A');
+        ?>
+        <!-- Dynamic Time-Based Greeting & Real-Time Clock -->
         <div class="owner-welcome-bar">
-          <h1 class="owner-welcome-title">Owner Dashboard &amp; Business Analytics</h1>
-          <p class="owner-welcome-sub">A single, uncluttered view of rent collections, occupancy, cash flow projections, and tenant reliability.</p>
+          <div>
+            <h1 class="owner-welcome-title">
+              <span id="ownerGreetingPrefix"><?= htmlspecialchars($ownerGreetingText) ?></span>, <?= htmlspecialchars($ownerFirstName) ?>!
+            </h1>
+            <p class="owner-welcome-sub">Owner Dashboard &amp; Business Analytics — rent collections, occupancy, cash flow projections, and tenant reliability.</p>
+          </div>
+          <div id="ownerLiveDateTime" class="owner-live-clock" aria-live="off"><?= htmlspecialchars($ownerClockDisplay) ?></div>
         </div>
 
-        <!-- PILLAR 4 (PRESCRIPTIVE): RECOMMENDED ACTIONS FOR TODAY -->
-        <div class="ba-insights-banner" id="recommendedActionsCard">
-          <div class="ba-insights-header">
-            <div class="ba-insights-title-wrap">
-              <div class="ba-insights-icon"><i data-lucide="sparkles"></i></div>
-              <div>
-                <h2 class="ba-insights-title">Recommended Actions for Today</h2>
-                <p class="ba-insights-sub">Practical suggestions based on tenant payment reliability, approvals, and unit activity</p>
-              </div>
-            </div>
-            <span class="ba-pillar-pill" id="smartInsightsBadge">Decision Support</span>
-          </div>
-          <div class="ba-insights-grid" id="smartInsightsList">
-            <div class="ba-empty-box">Reviewing your latest property activity...</div>
-          </div>
-        </div>
-
-        <!-- UNIFIED DEDUPLICATED 6-CARD KPI GRID (EVERY METRIC APPEARS ONCE) -->
+        <!-- 1. TOP: UNIFIED 4-CARD KPI GRID -->
         <div class="ba-unified-kpi-grid">
           <!-- 1. Total Rent Collected -->
           <div class="kpi-card">
@@ -1817,23 +1955,7 @@ try {
             </div>
           </div>
 
-          <!-- 3. Unit Occupancy -->
-          <div class="kpi-card">
-            <div class="kpi-card-top-row">
-              <span class="kpi-label" style="margin:0;">Unit Occupancy</span>
-              <span class="kpi-pill-tag" id="kpiUnitsAvailabilityTag">
-                <?= $availableUnitsCount > 0 ? $availableUnitsCount . ' Available' : 'Fully Rented' ?>
-              </span>
-            </div>
-            <div>
-              <div class="kpi-value" id="kpiUnitsRentedSummary"><?= $occupiedUnitsCount ?> of <?= $totalUnitsCountInit ?> Units Rented</div>
-              <div class="kpi-subtitle" id="kpiUnitsRentedSub">
-                <?= count($allTenants) ?> Active Tenant<?= count($allTenants) === 1 ? '' : 's' ?> · <?= $archivedTenantsCount ?> Past
-              </div>
-            </div>
-          </div>
-
-          <!-- 4. Open Requests (Maintenance + Tenant Requests combined once) -->
+          <!-- 3. Open Requests (Maintenance + Tenant Requests combined once) -->
           <div class="kpi-card">
             <div class="kpi-card-top-row">
               <span class="kpi-label" style="margin:0;">Open Requests</span>
@@ -1849,19 +1971,7 @@ try {
             </div>
           </div>
 
-          <!-- 5. Average Payment Speed (DSO) -->
-          <div class="kpi-card">
-            <div class="kpi-card-top-row">
-              <span class="kpi-label" style="margin:0;">Average Payment Speed (DSO)</span>
-              <span class="kpi-pill-tag" id="baKpiOnTimeBadge">0% Paid On Time</span>
-            </div>
-            <div>
-              <div class="kpi-value" id="baKpiDso">0.0 days</div>
-              <div class="kpi-subtitle" id="baKpiDsoSub">Average days tenants take to pay after billing</div>
-            </div>
-          </div>
-
-          <!-- 6. Next-Month Expected Cash Flow -->
+          <!-- 4. Next-Month Expected Cash Flow -->
           <div class="kpi-card">
             <div class="kpi-card-top-row">
               <span class="kpi-label" style="margin:0;">Next-Month Expected Cash Flow</span>
@@ -1874,52 +1984,80 @@ try {
           </div>
         </div>
 
-        <!-- ROW 1 CHARTS: MONTHLY RENT TIMELINE & NEXT-MONTH PROJECTION -->
+        <!-- 2. MIDDLE: ROW 1 CHARTS: MONTHLY RENT TIMELINE & NEXT-MONTH PROJECTION -->
         <div class="ba-two-col-grid">
           <!-- Monthly Rent Overview Chart -->
-          <div class="ba-card">
+          <div class="ba-card" id="baCardMonthlyRent">
             <div class="ba-card-head">
               <div>
                 <h2 class="ba-card-title">Monthly Rent Overview</h2>
-                <p class="ba-card-sub">Expected rent vs. rent actually paid each month</p>
+                <p class="ba-card-sub">Expected vs. paid rent per month</p>
               </div>
-              <span class="widget-badge">Monthly Timeline</span>
+              <div class="ba-card-head-actions">
+                <span class="widget-badge">Monthly Timeline</span>
+                <button type="button"
+                        class="ba-chart-toggle-btn"
+                        onclick="toggleDashboardChartCard(this)"
+                        title="Show/Hide Graph"
+                        aria-label="Show or hide Monthly Rent Overview graph"
+                        aria-expanded="true">
+                  <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
+                </button>
+              </div>
             </div>
-            <div class="revenue-chart-stage" style="height: 255px; min-height: 230px;">
-              <canvas id="chartCollectionEfficiency"></canvas>
-              <div id="revenueChartEmptyState" class="chart-empty-overlay">
-                <i data-lucide="bar-chart-3" style="width: 34px; height: 34px; color: var(--tr-golden-brown); margin-bottom: 10px;"></i>
-                <div style="font-size: 14.5px; font-weight: 800; color: var(--tr-dark-brown);">No Monthly Rent Records Yet</div>
-                <p style="font-size: 12.5px; color: var(--tr-text-muted); margin-top: 4px; max-width: 340px;">
-                  Once rent bills are created or tenants submit payments, your monthly rent summary will appear here.
-                </p>
+            <div class="ba-card-collapsible">
+              <div class="ba-card-collapsible-inner">
+                <div class="revenue-chart-stage" style="height: 255px; min-height: 230px;">
+                  <canvas id="chartCollectionEfficiency"></canvas>
+                  <div id="revenueChartEmptyState" class="chart-empty-overlay">
+                    <i data-lucide="bar-chart-3" style="width: 34px; height: 34px; color: var(--tr-golden-brown); margin-bottom: 10px;"></i>
+                    <div style="font-size: 14.5px; font-weight: 800; color: var(--tr-dark-brown);">No Monthly Rent Records Yet</div>
+                    <p style="font-size: 12.5px; color: var(--tr-text-muted); margin-top: 4px; max-width: 340px;">
+                      Once rent bills are created or tenants submit payments, your monthly rent summary will appear here.
+                    </p>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
 
           <!-- Next-Month Cash Flow Forecast Chart -->
-          <div class="ba-card">
+          <div class="ba-card" id="baCardCashFlowForecast">
             <div class="ba-card-head">
               <div>
-                <h2 class="ba-card-title">Next-Month Cash Flow Scenarios</h2>
-                <p class="ba-card-sub">Expected inflow vs. full capacity (including vacant units &amp; add-on spaces)</p>
+                <h2 class="ba-card-title">Next-Month Cash Flow</h2>
+                <p class="ba-card-sub">Expected inflow vs. full capacity</p>
               </div>
-              <span class="widget-badge" id="baForecastMonthBadge">Projection</span>
+              <div class="ba-card-head-actions">
+                <span class="widget-badge" id="baForecastMonthBadge">Projection</span>
+                <button type="button"
+                        class="ba-chart-toggle-btn"
+                        onclick="toggleDashboardChartCard(this)"
+                        title="Show/Hide Graph"
+                        aria-label="Show or hide Next-Month Cash Flow Scenarios graph"
+                        aria-expanded="true">
+                  <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
+                </button>
+              </div>
             </div>
 
-            <div class="ba-forecast-breakdown">
-              <div class="ba-mini-stat">
-                <div class="ba-mini-stat-label">Occupied Unit Rent</div>
-                <div class="ba-mini-stat-val" id="baForecastRent">₱0.00</div>
-              </div>
-              <div class="ba-mini-stat">
-                <div class="ba-mini-stat-label">Extra Capacity (Vacant)</div>
-                <div class="ba-mini-stat-val" id="baForecastVacancy">+₱0.00</div>
-              </div>
-            </div>
+            <div class="ba-card-collapsible">
+              <div class="ba-card-collapsible-inner">
+                <div class="ba-forecast-breakdown">
+                  <div class="ba-mini-stat">
+                    <div class="ba-mini-stat-label">Occupied Unit Rent</div>
+                    <div class="ba-mini-stat-val" id="baForecastRent">₱0.00</div>
+                  </div>
+                  <div class="ba-mini-stat">
+                    <div class="ba-mini-stat-label">Extra Capacity (Vacant)</div>
+                    <div class="ba-mini-stat-val" id="baForecastVacancy">+₱0.00</div>
+                  </div>
+                </div>
 
-            <div class="ba-chart-box" style="height: 190px;">
-              <canvas id="chartCashFlowForecast"></canvas>
+                <div class="ba-chart-box" style="height: 190px;">
+                  <canvas id="chartCashFlowForecast"></canvas>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1931,7 +2069,7 @@ try {
             <div class="ba-card-head">
               <div>
                 <h2 class="ba-card-title">Payment Reliability Risk</h2>
-                <p class="ba-card-sub">Risk score (0–100%) per tenant from payment delays, unpaid rent &amp; rejected receipts</p>
+                <p class="ba-card-sub">Risk score from delays &amp; unpaid rent</p>
               </div>
               <span class="widget-badge" id="baRiskCountBadge">Delinquency Risk</span>
             </div>
@@ -1959,7 +2097,7 @@ try {
             <div class="ba-card-head">
               <div>
                 <h2 class="ba-card-title">Unit Collection &amp; Watchlist</h2>
-                <p class="ba-card-sub">Per-unit rent collected, unpaid balance, and open maintenance requests</p>
+                <p class="ba-card-sub">Per-unit collections, balance &amp; open requests</p>
               </div>
               <span class="widget-badge">Unit Summary</span>
             </div>
@@ -1984,16 +2122,47 @@ try {
         </div>
 
         <!-- ROW 3 DIAGNOSTIC CHART: MAINTENANCE REQUESTS BY CATEGORY (CHART ONLY — NO DUPLICATE TABLE) -->
-        <div class="ba-card" style="margin-bottom: 12px;">
+        <div class="ba-card" id="baCardMaintenancePareto" style="margin-bottom: 26px;">
           <div class="ba-card-head">
             <div>
               <h2 class="ba-card-title">Maintenance Requests by Category</h2>
-              <p class="ba-card-sub">Request volume &amp; cumulative share across Plumbing, Electrical, Structural, Carpentry, and General</p>
+              <p class="ba-card-sub">Request volume and share across categories</p>
             </div>
-            <span class="widget-badge">Request Volume</span>
+            <div class="ba-card-head-actions">
+              <span class="widget-badge">Request Volume</span>
+              <button type="button"
+                      class="ba-chart-toggle-btn"
+                      onclick="toggleDashboardChartCard(this)"
+                      title="Show/Hide Graph"
+                      aria-label="Show or hide Maintenance Requests by Category graph"
+                      aria-expanded="true">
+                <i data-lucide="chevron-up" class="ba-toggle-chevron" aria-hidden="true"></i>
+              </button>
+            </div>
           </div>
-          <div class="ba-chart-box" style="height: 230px;">
-            <canvas id="chartMaintenancePareto"></canvas>
+          <div class="ba-card-collapsible">
+            <div class="ba-card-collapsible-inner">
+              <div class="ba-chart-box" style="height: 230px;">
+                <canvas id="chartMaintenancePareto"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. BOTTOM: PILLAR 4 (PRESCRIPTIVE): RECOMMENDED ACTIONS FOR TODAY -->
+        <div class="ba-insights-banner" id="recommendedActionsCard" style="margin-bottom: 0;">
+          <div class="ba-insights-header">
+            <div class="ba-insights-title-wrap">
+              <div class="ba-insights-icon"><i data-lucide="sparkles"></i></div>
+              <div>
+                <h2 class="ba-insights-title">Recommended Actions for Today</h2>
+                <p class="ba-insights-sub">Practical suggestions based on tenant payment reliability, approvals, and unit activity</p>
+              </div>
+            </div>
+            <span class="ba-pillar-pill" id="smartInsightsBadge">Decision Support</span>
+          </div>
+          <div class="ba-insights-grid" id="smartInsightsList">
+            <div class="ba-empty-box">Reviewing your latest property activity...</div>
           </div>
         </div>
 
@@ -2147,10 +2316,10 @@ try {
                   </div>
                 </div>
 
-                <!-- Archived Tenants Table Card (No Horizontal Scroll, Fixed Width) -->
-                <div class="archived-table-wrapper overflow-hidden">
-                  <div class="w-full overflow-hidden">
-                    <table class="w-full table-fixed" style="border-collapse: collapse; text-align: left; font-size: 13.5px;">
+                <!-- Archived Tenants Table Card (Fluid Desktop, Stacked Mobile Cards) -->
+                <div class="archived-table-wrapper">
+                  <div class="w-full rc-archived-scroll-wrap">
+                    <table class="w-full table-fixed rc-archived-table" style="border-collapse: collapse; text-align: left; font-size: 13.5px;">
                       <thead>
                         <tr style="border-bottom: 1.5px solid #2b2116; color: #1c140d; font-weight: 700; background: #fdf6ea;">
                           <th class="w-[20%]" style="padding: 14px 16px;">Tenant Name</th>
@@ -2178,7 +2347,7 @@ try {
                             $rowContact = htmlspecialchars($row['phone'] ?? '—', ENT_QUOTES, 'UTF-8');
                             $rowMoveIn = htmlspecialchars(!empty($row['move_in_date']) ? date('M j, Y', strtotime($row['move_in_date'])) : '—', ENT_QUOTES, 'UTF-8');
                             $rowMoveOut = htmlspecialchars(!empty($row['move_out_date']) ? date('M j, Y', strtotime($row['move_out_date'])) : (!empty($row['deleted_at']) ? date('M j, Y', strtotime($row['deleted_at'])) : 'Not set'), ENT_QUOTES, 'UTF-8');
-                            $rowAvatar = htmlspecialchars($row['profile_picture'] ?? '', ENT_QUOTES, 'UTF-8');
+                            $rowAvatar = htmlspecialchars($row['avatar_url'] ?? '', ENT_QUOTES, 'UTF-8');
                             $initial = strtoupper(mb_substr($row['name'] ?: 'T', 0, 1, 'UTF-8'));
                           ?>
                             <tr id="archived-row-<?= (int)$row['tenant_id'] ?>"
@@ -2196,8 +2365,9 @@ try {
                                 style="border-bottom: 1px solid rgba(166, 180, 204, 0.25);">
                               <td style="padding: 14px 16px; font-weight: 700; color: #0f172a;">
                                 <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
-                                  <?php if (!empty($row['profile_picture'])): ?>
-                                    <img src="<?= $rowAvatar ?>" alt="<?= $rowName ?>" style="width: 34px; height: 34px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0;">
+                                  <?php if (!empty($row['avatar_url'])): ?>
+                                    <img src="<?= $rowAvatar ?>" alt="<?= $rowName ?>" style="width: 34px; height: 34px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0;" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';">
+                                    <div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: none; align-items: center; justify-content: center; flex-shrink: 0;"><?= $initial ?></div>
                                   <?php else: ?>
                                     <div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;"><?= $initial ?></div>
                                   <?php endif; ?>
@@ -2377,7 +2547,7 @@ try {
 
         <!-- PERSISTENT TABBED FOLDER CONTAINER -->
         <div class="maintenance-folder-shell" id="reportsFolderShell">
-          <div class="maintenance-folder-tabs" role="tablist" aria-label="Tenant Report Views">
+          <div class="maintenance-folder-tabs" role="tablist" aria-label="Tenant Request Views">
             <button type="button"
                     class="maintenance-folder-tab active"
                     id="btnTabPendingReports"
@@ -2403,12 +2573,12 @@ try {
           <div class="maintenance-folder-body" id="reportsFolderBody">
             <div class="kanban-toolbar">
               <div class="kanban-toolbar-hint">
-                <span id="reportsFolderStateLabel">Pending Tenant Reports</span>
+                <span id="reportsFolderStateLabel">Pending Tenant Requests</span>
               </div>
               <div class="kanban-filter-wrap">
                 <select id="reportsCategoryFilter"
                         class="kanban-filter-select"
-                        aria-label="Filter reports by category"
+                        aria-label="Filter requests by category"
                         onchange="renderReportsFolderViews()">
                   <option value="ALL">All Categories</option>
                   <option value="Additional Occupant Registration">Additional Occupant Registration</option>
@@ -2447,7 +2617,7 @@ try {
                       <tr id="emptyReviewedReportsRow">
                         <td colspan="6" style="text-align: center; padding: 42px 14px; color: var(--text-muted); font-size: 14px;">
                           <div style="margin-bottom: 8px; display: flex; justify-content: center; color: #94a3b8;"><i data-lucide="clipboard-list" class="w-8 h-8" aria-hidden="true"></i></div>
-                          <strong>No reviewed general reports yet.</strong>
+                          <strong>No reviewed tenant requests yet.</strong>
                           <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">Approved and rejected requests will appear here for historical review.</div>
                         </td>
                       </tr>
@@ -2515,92 +2685,112 @@ try {
               </div>
 
               <!-- Table Card for Payments Needing Verification -->
+              <style>
+                #panePendingPayments .pending-payments-table-wrap {
+                  width: 100%;
+                  overflow-x: visible;
+                }
+                #panePendingPayments .pending-payments-table {
+                  width: 100%;
+                  border-collapse: collapse;
+                  text-align: left;
+                  font-size: 13.5px;
+                }
+                #panePendingPayments .pending-payments-table th,
+                #panePendingPayments .pending-payments-table td {
+                  padding: 14px 12px;
+                  vertical-align: middle;
+                }
+                #panePendingPayments .pending-payments-table tbody tr.pending-verification-row {
+                  cursor: pointer;
+                  background: #FFFDF9;
+                  border-bottom: 1px solid #EFE7DA;
+                  transition: background-color 0.16s ease;
+                }
+                #panePendingPayments .pending-payments-table tbody tr.pending-verification-row:hover {
+                  background: #F5EDDE !important;
+                }
+              </style>
               <div class="maintenance-completed-card">
-                <div style="overflow-x: auto;">
-                  <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 13.5px;">
+                <div class="pending-payments-table-wrap">
+                  <table class="pending-payments-table">
                     <thead>
                       <tr style="border-bottom: 2px solid rgba(166, 180, 204, 0.3); color: #422B0B; font-weight: 800; background: #EFE3CC;">
-                        <th style="padding: 14px 16px;">Billing Month</th>
-                        <th style="padding: 14px 16px;">Unit</th>
-                        <th style="padding: 14px 16px;">Tenant Name</th>
-                        <th style="padding: 14px 16px;">Amount Due</th>
-                        <th style="padding: 14px 16px;">Submitted Amount</th>
-                        <th style="padding: 14px 16px;">Method</th>
-                        <th style="padding: 14px 16px;">Proof / Receipt</th>
-                        <th style="padding: 14px 16px; text-align: right;">Verification Actions</th>
+                        <th>Tenant Name</th>
+                        <th>Unit</th>
+                        <th>Amount Due</th>
+                        <th>Submitted Amount</th>
+                        <th>Method &amp; Ref No.</th>
+                        <th style="text-align: center;">Status</th>
                       </tr>
                     </thead>
                     <tbody id="pendingVerificationTableBody">
                       <?php if (empty($pendingReviewPayments)): ?>
                       <tr id="emptyPendingVerificationRow">
-                        <td colspan="8" style="text-align: center; padding: 42px 14px; color: var(--text-muted); font-size: 14px;">
+                        <td colspan="6" style="text-align: center; padding: 42px 14px; color: var(--text-muted); font-size: 14px;">
                           <div style="margin-bottom: 8px; display: flex; justify-content: center; color: #9E6E2E;"><i data-lucide="check-circle" class="w-8 h-8" aria-hidden="true"></i></div>
                           <strong style="color: #302313;">All payment submissions are verified!</strong>
                           <div style="font-size: 12px; color: #7A6245; margin-top: 4px;">There are currently no tenant payment submissions awaiting manual verification.</div>
                         </td>
                       </tr>
                       <?php else: ?>
-                      <?php foreach ($pendingReviewPayments as $pending): 
-                        $receiptUrl = !empty($pending['receipt_filename'])
-                          ? ((str_starts_with($pending['receipt_filename'], 'http://') || str_starts_with($pending['receipt_filename'], 'https://'))
-                              ? $pending['receipt_filename']
-                              : ('uploads/receipts/' . $pending['receipt_filename']))
-                          : '';
+                      <?php foreach ($pendingReviewPayments as $pending):
+                        $pUnitRaw = trim((string)($pending['unit_number'] ?? ''));
+                        $pUnitLabel = $pUnitRaw !== ''
+                          ? (preg_match('/^unit\b/i', $pUnitRaw) ? $pUnitRaw : 'Unit ' . $pUnitRaw)
+                          : ('Unit ' . (string)($pending['unit_id'] ?? ''));
+
+                        $rawMethodStr = trim((string)($pending['payment_method'] ?? 'Bank Transfer'));
+                        $methodName = $rawMethodStr;
+                        $refNoDisplay = trim((string)($pending['reference_number'] ?? ''));
+                        if (preg_match('/^(.*?)\s*\(Ref:\s*([^)]+)\)\s*$/i', $rawMethodStr, $refMatches)) {
+                          $methodName = trim($refMatches[1]) ?: $rawMethodStr;
+                          if ($refNoDisplay === '') {
+                            $refNoDisplay = trim($refMatches[2]);
+                          }
+                        }
+                        $cycleHint = !empty($pending['billing_cycle']) ? date('M Y', strtotime($pending['billing_cycle'])) : '';
                       ?>
                       <tr class="clickable-payment-row pending-verification-row"
                           id="pending-row-<?= $pending['id'] ?>"
                           data-id="<?= $pending['id'] ?>"
                           data-tenant-id="<?= (int)$pending['tenant_id'] ?>"
                           data-status="pending"
-                          style="border-bottom: 1px solid rgba(166, 180, 204, 0.15);"
                           onclick="openPaymentDetailsModal(<?= htmlspecialchars(json_encode($pending), ENT_QUOTES, 'UTF-8') ?>)"
-                          title="Click to view detailed payment verification &amp; audit">
-                        <td style="padding: 14px 16px; font-weight: 700; color: #56380E; white-space: nowrap;">
-                          <?= !empty($pending['billing_cycle']) ? date('F Y', strtotime($pending['billing_cycle'])) : 'Current Cycle' ?>
-                        </td>
-                        <td style="padding: 14px 16px; white-space: nowrap;">
-                          <span class="clay-badge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 11.5px;">
-                            <?= htmlspecialchars($pending['unit_number']) ?>
-                          </span>
-                        </td>
-                        <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;">
+                          title="Click to inspect payment proof and Approve or Reject">
+                        <td style="font-weight: 600; color: #0f172a; min-width: 150px;">
                           <div style="display: flex; align-items: center; gap: 8px;">
                             <div style="width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #B58F53, #56380E); color: #fffdf8; font-weight: 800; font-size: 12px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-                              <?= strtoupper(substr($pending['tenant_name'], 0, 1)) ?>
+                              <?= strtoupper(substr((string)($pending['tenant_name'] ?? 'T'), 0, 1)) ?>
                             </div>
-                            <span><?= htmlspecialchars($pending['tenant_name']) ?></span>
+                            <span style="line-height: 1.3; word-break: break-word;"><?= htmlspecialchars((string)($pending['tenant_name'] ?? '')) ?></span>
                           </div>
                         </td>
-                        <td style="padding: 14px 16px; font-weight: 700; color: #302313; white-space: nowrap;">
+                        <td style="white-space: nowrap;">
+                          <span class="clay-badge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 11.5px;">
+                            <?= htmlspecialchars($pUnitLabel) ?>
+                          </span>
+                        </td>
+                        <td style="font-weight: 700; color: #302313; white-space: nowrap;">
                           ₱<?= number_format((float)$pending['amount_due'], 2) ?>
                         </td>
-                        <td style="padding: 14px 16px; font-weight: 800; color: #047857; white-space: nowrap;">
+                        <td style="font-weight: 800; color: #047857; white-space: nowrap;">
                           ₱<?= number_format((float)$pending['amount_paid'], 2) ?>
                         </td>
-                        <td style="padding: 14px 16px; font-size: 12.5px; color: #56380E; font-weight: 600; white-space: nowrap;">
-                          <?= htmlspecialchars($pending['payment_method'] ?? 'Bank Transfer') ?>
-                        </td>
-                        <td style="padding: 14px 16px; white-space: nowrap;">
-                          <?php if (!empty($receiptUrl)): ?>
-                            <a href="<?= htmlspecialchars($receiptUrl, ENT_QUOTES, 'UTF-8') ?>" target="_blank" onclick="event.stopPropagation();" class="btn-inspect-proof" style="display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; font-size: 12px; text-decoration: none; border-radius: 8px;" title="Inspect uploaded receipt proof">
-                              <i data-lucide="file-text" class="w-3.5 h-3.5" aria-hidden="true"></i> View Proof
-                            </a>
-                          <?php else: ?>
-                            <span style="font-size: 12px; color: var(--text-muted); font-style: italic;">No attachment</span>
+                        <td style="font-size: 12.5px; color: #56380E; word-break: break-word;">
+                          <div style="font-weight: 700; color: #422B0B; line-height: 1.3;">
+                            <?= htmlspecialchars($methodName) ?>
+                          </div>
+                          <?php if ($refNoDisplay !== '' || $cycleHint !== ''): ?>
+                            <div style="font-size: 11.5px; color: #7A6245; margin-top: 2px; line-height: 1.3;">
+                              <?= $refNoDisplay !== '' ? 'Ref: ' . htmlspecialchars($refNoDisplay) : htmlspecialchars($cycleHint) ?>
+                            </div>
                           <?php endif; ?>
                         </td>
-                        <td style="padding: 14px 16px; text-align: right; white-space: nowrap;">
-                          <div style="display: inline-flex; align-items: center; gap: 6px;" onclick="event.stopPropagation();">
-                            <button type="button" class="btn-verify-approve" style="padding: 6px 14px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; font-weight: 700; border-radius: 8px;" onclick="openPaymentDetailsModal(<?= htmlspecialchars(json_encode($pending), ENT_QUOTES, 'UTF-8') ?>, 'approved')">
-                              <i data-lucide="check" class="w-3.5 h-3.5" aria-hidden="true"></i> Approve
-                            </button>
-                            <button type="button" class="btn-verify-reject" style="padding: 6px 14px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; font-weight: 700; border-radius: 8px;" onclick="openPaymentDetailsModal(<?= htmlspecialchars(json_encode($pending), ENT_QUOTES, 'UTF-8') ?>, 'rejected')">
-                              <i data-lucide="x" class="w-3.5 h-3.5" aria-hidden="true"></i> Reject
-                            </button>
-                            <button type="button" class="clay-btn clay-btn-secondary" style="padding: 6px 12px; font-size: 12px; border-radius: 8px;" onclick="openPaymentDetailsModal(<?= htmlspecialchars(json_encode($pending), ENT_QUOTES, 'UTF-8') ?>)" title="View full details">
-                              Details
-                            </button>
-                          </div>
+                        <td style="text-align: center; white-space: nowrap;">
+                          <span class="clay-badge" style="background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.35); font-weight: 800; font-size: 11.5px; padding: 4px 12px; border-radius: 9999px; display: inline-block;">
+                            Pending
+                          </span>
                         </td>
                       </tr>
                       <?php endforeach; ?>
@@ -3644,7 +3834,7 @@ try {
             <span id="mdlReportCategory" class="report-category-pill">General Inquiry</span>
             <span id="mdlReportStatusPill" class="report-status-pill report-status-pill--pending">PENDING</span>
           </div>
-          <h2 id="mdlReportSubject" style="font-size: 19px; font-weight: 800; color: #0f172a; margin: 0;">Report Subject</h2>
+          <h2 id="mdlReportSubject" style="font-size: 19px; font-weight: 800; color: #0f172a; margin: 0;">Request Subject</h2>
           <p id="mdlReportDate" style="font-size: 12px; color: var(--text-muted); margin: 4px 0 0 0;">Submitted on -</p>
         </div>
         <button type="button" class="modal-close-btn btn-icon-close" onclick="closeModal('reportDetailsModal')" title="Close" aria-label="Close"><i data-lucide="x" class="w-4 h-4" aria-hidden="true"></i></button>
@@ -4002,7 +4192,7 @@ try {
 
   <!-- LIGHTBOX MODAL: FULL PROOF OF PAYMENT RECEIPT PREVIEW -->
   <div class="modal-backdrop" id="viewReceiptImageModal" onclick="if(event.target === this) closeModal('viewReceiptImageModal')" style="display: none; align-items: center; justify-content: center; z-index: 99999;">
-    <div class="relative max-w-2xl w-[95%] bg-white rounded-2xl p-5 sm:p-6 shadow-2xl" onclick="event.stopPropagation()" style="background: #ffffff; border-radius: 20px; max-width: 620px; width: 95%; padding: 24px; box-shadow: 0 25px 60px rgba(0,0,0,0.3);">
+    <div class="relative max-w-2xl w-[95%] bg-white rounded-2xl p-5 sm:p-6 shadow-2xl" onclick="event.stopPropagation()" style="background: #ffffff; border-radius: 20px; max-width: 680px; width: 95%; padding: 24px; box-shadow: 0 25px 60px rgba(0,0,0,0.3);">
       <div class="flex justify-between items-center mb-4 pb-3 border-b border-gray-200" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #e2e8f0;">
         <h3 id="viewReceiptModalTitle" class="text-base sm:text-lg font-bold text-gray-900 flex items-center gap-2" style="font-size: 16px; font-weight: 800; color: #0f172a; margin: 0; display: flex; align-items: center; gap: 8px;">
           <i data-lucide="receipt" class="w-5 h-5 text-gray-700"></i>
@@ -4012,10 +4202,10 @@ try {
           <i data-lucide="x" class="w-5 h-5" aria-hidden="true"></i>
         </button>
       </div>
-      <div id="viewReceiptModalBody" class="text-center p-2">
-        <img id="viewReceiptModalImg" src="" alt="Proof of Payment" class="max-w-full max-h-[70vh] rounded-lg mx-auto object-contain shadow-sm" style="max-width: 100%; max-height: 70vh; border-radius: 12px; margin: 0 auto; display: block;">
-        <div id="viewReceiptModalEmpty" class="hidden py-10 text-gray-400 text-sm font-medium" style="display: none; padding: 40px 0; color: #94a3b8; font-size: 14px;">
-          No receipt photo on file for this billing record.
+      <div id="viewReceiptModalBody" class="text-center p-2" style="min-height: 160px; display: flex; align-items: center; justify-content: center; flex-direction: column;">
+        <img id="viewReceiptModalImg" src="" alt="Proof of Payment" class="max-w-full max-h-[75vh] rounded-lg mx-auto object-contain shadow-sm" style="max-width: 100%; max-height: 75vh; width: auto; height: auto; object-fit: contain; display: block; margin: 0 auto; border-radius: 8px;">
+        <div id="viewReceiptModalEmpty" class="hidden py-10 text-gray-500 text-sm font-semibold" style="display: none; padding: 40px 16px; color: #5C462D; font-size: 14px; font-weight: 600;">
+          No proof of payment photo available.
         </div>
       </div>
     </div>
@@ -5301,13 +5491,23 @@ try {
 
     function resolveTenantAvatarSrc(t) {
       if (!t) return '';
-      if (Object.prototype.hasOwnProperty.call(t, 'avatar_url')) {
-        return String(t.avatar_url || '').trim();
-      }
-      const raw = String(t.profile_picture || '').trim();
-      if (!raw) return '';
-      if (raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('uploads/')) {
-        return raw;
+      const candidates = [t.avatar_url, t.profile_picture];
+      for (const candidate of candidates) {
+        const raw = String(candidate || '').trim().replace(/\\/g, '/');
+        if (!raw) continue;
+        if (/^(?:https?:\/\/|data:image\/)/i.test(raw)) {
+          return raw;
+        }
+        const clean = raw.replace(/^\.?\//, '').replace(/^RentConnect\//i, '');
+        if (clean.startsWith('uploads/')) {
+          return clean;
+        }
+        if (clean.startsWith('avatars/')) {
+          return 'uploads/' + clean;
+        }
+        if (!clean.includes('/')) {
+          return 'uploads/avatars/' + clean;
+        }
       }
       return '';
     }
@@ -6028,19 +6228,61 @@ try {
       if (window.lucide && typeof window.lucide.createIcons === 'function') window.lucide.createIcons();
     }
 
+    function resolveTenantReceiptImageUrl(rawFilename) {
+      const raw = String(rawFilename || '').trim();
+      if (!raw) return '';
+      if (/^(?:https?:\/\/|data:image\/|\/)/i.test(raw)) {
+        return raw;
+      }
+      const clean = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (clean.startsWith('uploads/')) {
+        return clean;
+      }
+      if (clean.startsWith('receipts/') || clean.startsWith('payments/') || clean.startsWith('proofs/')) {
+        return 'uploads/' + clean;
+      }
+      return 'uploads/receipts/' + encodeURIComponent(clean);
+    }
+
     function viewTenantReceiptPhoto() {
       const m = document.getElementById('viewReceiptImageModal');
       const img = document.getElementById('viewReceiptModalImg');
       const empty = document.getElementById('viewReceiptModalEmpty');
       if (!m || !img) return;
-      if (window.currentActiveTenantReceiptPhoto && window.currentActiveTenantReceiptPhoto.trim() !== '') {
-        img.src = 'uploads/receipts/' + encodeURIComponent(window.currentActiveTenantReceiptPhoto);
-        img.style.display = 'block';
-        if (empty) empty.style.display = 'none';
-      } else {
-        img.src = '';
+
+      const showMissingReceiptFallback = (customMsg = 'No proof of payment photo available.') => {
+        img.onerror = null;
+        img.onload = null;
+        img.removeAttribute('src');
         img.style.display = 'none';
-        if (empty) empty.style.display = 'block';
+        if (empty) {
+          empty.textContent = customMsg;
+          empty.classList.remove('hidden');
+          empty.style.display = 'block';
+        }
+      };
+
+      const resolvedSrc = resolveTenantReceiptImageUrl(window.currentActiveTenantReceiptPhoto);
+      if (!resolvedSrc) {
+        showMissingReceiptFallback();
+        openModal('viewReceiptImageModal');
+        if (window.lucide && typeof window.lucide.createIcons === 'function') window.lucide.createIcons();
+        return;
+      }
+
+      img.onerror = () => showMissingReceiptFallback();
+      img.onload = () => {
+        img.style.display = 'block';
+        if (empty) {
+          empty.classList.add('hidden');
+          empty.style.display = 'none';
+        }
+      };
+      img.src = resolvedSrc;
+      img.style.display = 'block';
+      if (empty) {
+        empty.classList.add('hidden');
+        empty.style.display = 'none';
       }
       openModal('viewReceiptImageModal');
       if (window.lucide && typeof window.lucide.createIcons === 'function') window.lucide.createIcons();
@@ -6452,6 +6694,10 @@ try {
                 if (!window.currentActiveTenantReceiptPhoto && ld.receipt_filename) {
                   window.currentActiveTenantReceiptPhoto = ld.receipt_filename;
                 }
+              }
+
+              if (!window.currentActiveTenantReceiptPhoto && data.tenant && data.tenant.latest_receipt_filename) {
+                window.currentActiveTenantReceiptPhoto = data.tenant.latest_receipt_filename;
               }
             }
           })
@@ -7511,8 +7757,9 @@ try {
       let html = '';
       tenants.forEach(t => {
         const initial = (t.name ? t.name.charAt(0) : 'T').toUpperCase();
-        const avatarHtml = t.profile_picture 
-          ? `<img src="${escapeHtml(t.profile_picture)}" alt="${escapeHtml(t.name)}" style="width: 34px; height: 34px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0;">`
+        const avatarSrc = resolveTenantAvatarSrc(t);
+        const avatarHtml = avatarSrc
+          ? `<img src="${escapeHtml(avatarSrc)}" alt="${escapeHtml(t.name)}" style="width: 34px; height: 34px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0;" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';"><div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: none; align-items: center; justify-content: center; flex-shrink: 0;">${initial}</div>`
           : `<div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">${initial}</div>`;
 
         const tenantUnit = t.archived_unit_number || 'Unit N/A';
@@ -7645,10 +7892,11 @@ try {
         // Avatar
         const avatarContainer = document.getElementById('archivedModalAvatarContainer');
         if (avatarContainer) {
-          if (t.profile_picture && t.profile_picture.trim() !== '') {
-            avatarContainer.innerHTML = `<img src="${escapeHtml(t.profile_picture)}" alt="${escapeHtml(t.name)}" class="w-14 h-14 rounded-full object-cover border-2 border-[#B89B72] shadow-sm">`;
+          const avatarSrc = resolveTenantAvatarSrc(t);
+          const initial = (t.name ? t.name.charAt(0) : 'T').toUpperCase();
+          if (avatarSrc) {
+            avatarContainer.innerHTML = `<img src="${escapeHtml(avatarSrc)}" alt="${escapeHtml(t.name)}" class="w-14 h-14 rounded-full object-cover border-2 border-[#B89B72] shadow-sm" style="width: 56px; height: 56px; border-radius: 50%; object-fit: cover;" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';"><div class="w-14 h-14 rounded-full bg-[#B89B72] text-[#4A3728] font-black text-xl items-center justify-center border-2 border-[#4A3728]/20 shadow-sm" style="display: none;">${escapeHtml(initial)}</div>`;
           } else {
-            const initial = (t.name ? t.name.charAt(0) : 'T').toUpperCase();
             avatarContainer.innerHTML = `<div class="w-14 h-14 rounded-full bg-[#B89B72] text-[#4A3728] font-black text-xl flex items-center justify-center border-2 border-[#4A3728]/20 shadow-sm">${escapeHtml(initial)}</div>`;
           }
         }
@@ -7856,10 +8104,12 @@ try {
           }
           if (usernameBadge) usernameBadge.textContent = t.username ? `@${t.username}` : '@RC000';
           if (avatarEl) {
-            if (t.profile_picture) {
-              avatarEl.innerHTML = `<img src="${escapeHtml(t.profile_picture)}" alt="${escapeHtml(t.name)}" style="width: 100%; height: 100%; object-fit: cover; border-radius: 14px;">`;
+            const avatarSrc = resolveTenantAvatarSrc(t);
+            const fallbackInitial = (t.name ? t.name.charAt(0) : 'T').toUpperCase();
+            if (avatarSrc) {
+              avatarEl.innerHTML = `<img src="${escapeHtml(avatarSrc)}" alt="${escapeHtml(t.name)}" style="width: 100%; height: 100%; object-fit: cover; border-radius: 50%;" onerror="this.parentElement.textContent='${escapeHtml(fallbackInitial)}'">`;
             } else {
-              avatarEl.textContent = (t.name ? t.name.charAt(0) : 'T').toUpperCase();
+              avatarEl.textContent = fallbackInitial;
             }
           }
 
@@ -9084,7 +9334,7 @@ try {
       if (pendingPane) pendingPane.style.display = isReviewed ? 'none' : 'block';
       if (reviewedPane) reviewedPane.style.display = isReviewed ? 'block' : 'none';
       if (stateLabel) {
-        stateLabel.textContent = isReviewed ? 'Reviewed Tenant Reports' : 'Pending Tenant Reports';
+        stateLabel.textContent = isReviewed ? 'Reviewed Tenant Requests' : 'Pending Tenant Requests';
       }
     }
 
@@ -9145,7 +9395,7 @@ try {
           <div style="margin-bottom: 6px;">
             <span class="report-category-pill">${escapeHtml(catText)}</span>
           </div>
-          <div class="kanban-card-title" title="${escapeHtml(rep.subject || 'General Report')}">${escapeHtml(rep.subject || 'General Report')}</div>
+          <div class="kanban-card-title" title="${escapeHtml(rep.subject || 'Tenant Request')}">${escapeHtml(rep.subject || 'Tenant Request')}</div>
           <div class="kanban-card-meta">
             <span style="display:inline-flex;align-items:center;gap:4px;">${window.rcIcon('user', 'w-3.5 h-3.5')} ${escapeHtml(rep.tenant_name || 'Tenant')}</span>
             <span>${escapeHtml(dateStr)}</span>
@@ -9258,14 +9508,14 @@ try {
       renderReportsCardGrid(
         document.getElementById('reportsPendingGrid'),
         pendingList,
-        'No pending general reports',
-        catFilter === 'ALL' ? 'New tenant requests will appear here for review.' : `No pending reports under "${catFilter}".`
+        'No pending tenant requests',
+        catFilter === 'ALL' ? 'New tenant requests will appear here for review.' : `No pending requests under "${catFilter}".`
       );
       renderReviewedReportsTable(
         document.getElementById('reviewedReportsTableBody'),
         reviewedList,
-        'No reviewed general reports yet',
-        catFilter === 'ALL' ? 'Approved and rejected reports appear here.' : `No reviewed reports under "${catFilter}".`
+        'No reviewed tenant requests yet',
+        catFilter === 'ALL' ? 'Approved and rejected requests appear here.' : `No reviewed requests under "${catFilter}".`
       );
       updateReportCounters();
     }
@@ -9279,7 +9529,7 @@ try {
           renderReportsFolderViews();
         }
       } catch (err) {
-        if (!silent) showToast('Failed to fetch tenant reports', 'error');
+        if (!silent) showToast('Failed to fetch tenant requests', 'error');
       }
     }
 
@@ -10478,7 +10728,7 @@ try {
         { title: 'Tenant Directory & Units', sub: 'Manage units and active residents', tag: 'Directory', kind: 'section', sectionId: 'sectionDirectory', navId: 'navTenantDirectory', keys: 'tenants directory units apartments residents' },
         { title: 'Archived Tenant Accounts', sub: 'Moved-out and archived resident records', tag: 'Archive', kind: 'archived_section', keys: 'archived tenants moved out history deleted' },
         { title: 'Maintenance Tickets', sub: 'Active and completed repair requests', tag: 'Repairs', kind: 'section', sectionId: 'sectionTickets', navId: 'navMaintenanceTickets', keys: 'maintenance tickets repairs issues' },
-        { title: 'Tenant Reports', sub: 'Occupants, pets, modifications & general requests', tag: 'Reports', kind: 'section', sectionId: 'sectionReports', navId: 'navTenantReports', keys: 'reports general occupant pet customization modification inquiry' },
+        { title: 'Tenant Requests', sub: 'Occupants, pets, modifications & general requests', tag: 'Requests', kind: 'section', sectionId: 'sectionReports', navId: 'navTenantReports', keys: 'requests reports general occupant pet customization modification inquiry' },
         { title: 'Payment Verification & Ledger', sub: 'Verify payment proofs, receipts, and rent schedules', tag: 'Payments', kind: 'section', sectionId: 'sectionPayments', navId: 'navPaymentVerification', keys: 'payments receipts verification ledger billing rent' },
         { title: 'Account Settings & Password', sub: 'Manage owner profile and login security', tag: 'Settings', kind: 'section', sectionId: 'sectionProfile', navId: null, keys: 'settings profile password account security' }
       ];
@@ -10668,27 +10918,6 @@ try {
             `;
           }).join('');
         }
-      }
-
-      // -----------------------------------------------------------------------
-      // PILLAR 1: AVERAGE PAYMENT SPEED (DSO) KPI CARD
-      // -----------------------------------------------------------------------
-      const desc = ba.descriptive || {};
-      const elDso = document.getElementById('baKpiDso');
-      const elOnTime = document.getElementById('baKpiOnTimeBadge');
-      const elDsoSub = document.getElementById('baKpiDsoSub');
-      if (elDso) {
-        elDso.textContent = desc.has_dso_data ? `${Number(desc.dso_days || 0).toFixed(1)} days` : '—';
-      }
-      if (elOnTime) {
-        elOnTime.textContent = desc.has_dso_data
-          ? `${Number(desc.on_time_collection_rate_pct || 0).toFixed(0)}% Paid On Time`
-          : 'No Paid Bills Yet';
-      }
-      if (elDsoSub) {
-        elDsoSub.textContent = desc.has_dso_data
-          ? `Across ${desc.settled_payments_count || 0} paid rent bill(s)`
-          : 'Average days tenants take to pay after billing';
       }
 
       // -----------------------------------------------------------------------
@@ -10987,26 +11216,7 @@ try {
             elPendTag.classList.toggle('accent', pendingApprovals > 0);
           }
 
-          // 3. Unit Occupancy (Single Source)
-          const occUnits = Number(units.occupied_units || 0);
-          const availUnits = Number(units.available_units || 0);
-          const totUnits = Number(units.total_units || 0);
-          const activeTenants = Number(units.total_active_tenants || 0);
-          const archivedTenants = Number(units.total_archived_tenants || 0);
-          const elUnitsSum = document.getElementById('kpiUnitsRentedSummary');
-          const elUnitsTag = document.getElementById('kpiUnitsAvailabilityTag');
-          const elUnitsSub = document.getElementById('kpiUnitsRentedSub');
-          if (elUnitsSum) {
-            elUnitsSum.textContent = `${occUnits} of ${totUnits} Units Rented`;
-          }
-          if (elUnitsTag) {
-            elUnitsTag.textContent = availUnits > 0 ? `${availUnits} Available` : 'Fully Rented';
-          }
-          if (elUnitsSub) {
-            elUnitsSub.textContent = `${activeTenants} Active Tenant${activeTenants === 1 ? '' : 's'} · ${archivedTenants} Past`;
-          }
-
-          // 4. Open Requests (Maintenance + Tenant Requests combined once)
+          // 3. Open Requests (Maintenance + Tenant Requests combined once)
           const openMaint = Number(maint.active_tickets || 0);
           const pendReports = Number(reports.pending_reports || 0);
           const totalOpen = openMaint + pendReports;
@@ -11260,6 +11470,127 @@ try {
         });
       }
     })();
+
+    (function initOwnerLiveGreetingClock() {
+      const greetingEl = document.getElementById('ownerGreetingPrefix');
+      const clockEl = document.getElementById('ownerLiveDateTime');
+      if (!greetingEl && !clockEl) return;
+
+      const updateClock = () => {
+        const now = new Date();
+        const hrParts = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Manila',
+          hour: 'numeric',
+          hour12: false
+        }).formatToParts(now);
+        const hrPart = hrParts.find(p => p.type === 'hour');
+        const hour = hrPart ? (parseInt(hrPart.value, 10) % 24) : now.getHours();
+
+        if (greetingEl) {
+          greetingEl.textContent = (hour >= 5 && hour < 12)
+            ? 'Good Morning'
+            : ((hour >= 12 && hour < 18) ? 'Good Afternoon' : 'Good Evening');
+        }
+        if (clockEl) {
+          const datePart = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Manila',
+            weekday: 'long',
+            month: 'long',
+            day: 'numeric',
+            year: 'numeric'
+          }).format(now);
+          const timePart = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'Asia/Manila',
+            hour: 'numeric',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: true
+          }).format(now);
+          clockEl.textContent = `${datePart} \u2022 ${timePart}`;
+        }
+      };
+
+      updateClock();
+      setInterval(updateClock, 1000);
+    })();
+
+    window.toggleDashboardChartCard = function toggleDashboardChartCard(btn) {
+      if (!btn) return;
+      const card = btn.closest('.ba-card');
+      if (!card) return;
+
+      const isCollapsed = card.classList.toggle('is-collapsed');
+      btn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+
+      if (!isCollapsed) {
+        const collapsible = card.querySelector('.ba-card-collapsible');
+        const resizeNestedCharts = () => {
+          const canvases = card.querySelectorAll('canvas');
+          canvases.forEach((canvas) => {
+            if (window.Chart && typeof window.Chart.getChart === 'function') {
+              const chart = window.Chart.getChart(canvas);
+              if (chart && typeof chart.resize === 'function') {
+                chart.resize();
+              }
+            }
+          });
+        };
+
+        if (collapsible) {
+          const onEnd = (e) => {
+            if (e.target === collapsible && e.propertyName === 'grid-template-rows') {
+              collapsible.removeEventListener('transitionend', onEnd);
+              resizeNestedCharts();
+            }
+          };
+          collapsible.addEventListener('transitionend', onEnd);
+        }
+
+        requestAnimationFrame(() => {
+          resizeNestedCharts();
+          setTimeout(resizeNestedCharts, 340);
+        });
+      }
+    };
+
+    (function initMobileSidebarCloseButton() {
+      const injectCloseBtn = () => {
+        const header = document.querySelector('#appSidebar .sidebar-top-header');
+        if (!header || document.getElementById('mobileSidebarCloseBtn')) return;
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.id = 'mobileSidebarCloseBtn';
+        closeBtn.className = 'mobile-sidebar-close-btn';
+        closeBtn.setAttribute('aria-label', 'Close Navigation Menu');
+        closeBtn.setAttribute('title', 'Close Menu');
+        closeBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="pointer-events: none;"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
+        closeBtn.addEventListener('click', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (typeof window.closeSidebarMobile === 'function') {
+            window.closeSidebarMobile();
+          } else {
+            const sb = document.getElementById('appSidebar');
+            const overlay = document.querySelector('.sidebar-overlay');
+            if (sb) sb.classList.remove('mobile-open');
+            if (overlay) {
+              overlay.classList.remove('active');
+              overlay.style.display = 'none';
+              overlay.style.pointerEvents = 'none';
+            }
+          }
+        });
+        header.appendChild(closeBtn);
+      };
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectCloseBtn);
+      } else {
+        injectCloseBtn();
+      }
+    })();
   </script>
+  <?php require_once __DIR__ . '/includes/session_guard.php'; ?>
 </body>
 </html>

@@ -24,13 +24,9 @@ if ($requestMethod === 'OPTIONS') {
 }
 
 // Security Check: Landlord Only
-if (!Auth::isLandlord()) {
-    http_response_code(403);
-    echo json_encode([
-        'status' => 'error',
-        'message' => 'Unauthorized: Only the landlord has permission to manage the tenant directory.'
-    ]);
-    exit;
+Auth::requireAuthJson('landlord');
+if ($requestMethod === 'GET' && session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
 }
 
 $pdo = Database::getConnection();
@@ -45,19 +41,28 @@ function resolveDirectoryAvatarUrl(?string $profilePicture): string
     if ($pic === '') {
         return '';
     }
-    if (str_starts_with($pic, 'http://') || str_starts_with($pic, 'https://')) {
+    if (str_starts_with($pic, 'http://') || str_starts_with($pic, 'https://') || str_starts_with($pic, 'data:image/')) {
         return $pic;
     }
 
     $rootDir = dirname(__DIR__);
     $clean = ltrim(str_replace('\\', '/', $pic), '/');
-    if ($clean !== '' && is_file($rootDir . '/' . $clean)) {
+    $clean = preg_replace('/^\.\//', '', $clean);
+    $clean = preg_replace('/^RentConnect\//i', '', $clean);
+    $pathOnly = preg_replace('/[?#].*$/', '', $clean);
+
+    if ($pathOnly !== '' && is_file($rootDir . '/' . $pathOnly)) {
         return $clean;
     }
 
-    $avatarRel = 'uploads/avatars/' . basename($clean);
-    if (is_file($rootDir . '/' . $avatarRel)) {
-        return $avatarRel;
+    if ($pathOnly !== '' && is_file($rootDir . '/uploads/' . $pathOnly)) {
+        return 'uploads/' . $clean;
+    }
+
+    $baseName = basename($pathOnly);
+    if ($baseName !== '' && $baseName !== '.' && is_file($rootDir . '/uploads/avatars/' . $baseName)) {
+        $suffix = substr($clean, strlen($pathOnly));
+        return 'uploads/avatars/' . $baseName . $suffix;
     }
 
     return '';
@@ -226,6 +231,16 @@ try {
             $pDepStmt->execute([':tid' => $tId]);
             $latestDeposit = $pDepStmt->fetch(PDO::FETCH_ASSOC);
 
+            // Fallback: latest uploaded proof across any payment row if latest Rent/Deposit row has none yet
+            $pAnyReceiptStmt = $pdo->prepare("
+                SELECT receipt_filename
+                FROM payments
+                WHERE tenant_id = :tid AND receipt_filename IS NOT NULL AND TRIM(receipt_filename) != ''
+                ORDER BY id DESC LIMIT 1
+            ");
+            $pAnyReceiptStmt->execute([':tid' => $tId]);
+            $tenant['latest_receipt_filename'] = $pAnyReceiptStmt->fetchColumn() ?: null;
+
             echo json_encode([
                 'status'         => 'success',
                 'tenant'         => $tenant,
@@ -271,6 +286,7 @@ try {
                     ? date('M j, Y', strtotime($at['move_out_date']))
                     : (!empty($at['deleted_at']) ? date('M j, Y', strtotime($at['deleted_at'])) : 'Not set');
                 $at['total_paid_formatted'] = '₱' . number_format((float)$at['total_paid'], 2);
+                $at['avatar_url'] = resolveDirectoryAvatarUrl($at['profile_picture'] ?? null);
                 $at['initial'] = strtoupper(mb_substr(trim(explode(' ', trim($at['name']))[0]), 0, 1, 'UTF-8')) ?: 'T';
             }
 
@@ -1111,6 +1127,7 @@ try {
                     exit;
                 }
                 $_SESSION['last_tenant_create_time'] = $now;
+                session_write_close();
             }
 
             $firstName = trim((string)($input['first_name'] ?? ''));

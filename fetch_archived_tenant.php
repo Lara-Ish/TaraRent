@@ -93,6 +93,25 @@ try {
     $tenant['monthly_rent_formatted'] = '₱' . number_format((float)($tenant['archived_monthly_rent'] ?: 3000.00), 2);
     $tenant['initial'] = strtoupper(mb_substr(trim(explode(' ', trim((string)$tenant['name']))[0]), 0, 1, 'UTF-8')) ?: 'T';
 
+    $resolvedAvatarUrl = '';
+    $rawPic = trim((string)($tenant['profile_picture'] ?? ''));
+    if ($rawPic !== '') {
+        if (str_starts_with($rawPic, 'http://') || str_starts_with($rawPic, 'https://') || str_starts_with($rawPic, 'data:image/')) {
+            $resolvedAvatarUrl = $rawPic;
+        } else {
+            $cleanPic = preg_replace('/^RentConnect\//i', '', preg_replace('/^\.\//', '', ltrim(str_replace('\\', '/', $rawPic), '/')));
+            $pathOnly = preg_replace('/[?#].*$/', '', $cleanPic);
+            if ($pathOnly !== '' && is_file(__DIR__ . '/' . $pathOnly)) {
+                $resolvedAvatarUrl = $cleanPic;
+            } elseif ($pathOnly !== '' && is_file(__DIR__ . '/uploads/' . $pathOnly)) {
+                $resolvedAvatarUrl = 'uploads/' . $cleanPic;
+            } elseif (basename($pathOnly) !== '' && is_file(__DIR__ . '/uploads/avatars/' . basename($pathOnly))) {
+                $resolvedAvatarUrl = 'uploads/avatars/' . basename($pathOnly) . substr($cleanPic, strlen($pathOnly));
+            }
+        }
+    }
+    $tenant['avatar_url'] = $resolvedAvatarUrl;
+
     $emergencyName = trim((string)($tenant['emergency_contact_name'] ?? ''));
     $emergencyPhone = trim((string)($tenant['emergency_contact_phone'] ?? ''));
     $emergencyRel = trim((string)($tenant['emergency_contact_relationship'] ?? ''));

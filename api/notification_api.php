@@ -20,12 +20,19 @@ if ($requestMethod === 'OPTIONS') {
 
 $user = Auth::user();
 if (!$user || !isset($user['id'])) {
+    if (Auth::getTerminationReason() !== null) {
+        Auth::requireAuthJson();
+    }
     http_response_code(401);
     echo json_encode([
         'status' => 'error',
         'message' => 'Unauthorized: Please log in to view or manage notifications.'
     ]);
     exit;
+}
+
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
 }
 
 $pdo = Database::getConnection();

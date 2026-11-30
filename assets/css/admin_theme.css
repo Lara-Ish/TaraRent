@@ -1963,7 +1963,7 @@ body.admin-warm-theme .unit-dir-status-pill {
   justify-content: center;
   min-width: 112px;
   padding: 6px 18px;
-  border-radius: 999px;
+  border-radius: 9999px;
   border: 1.5px solid #1E150A;
   font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
   font-size: 13.5px;
@@ -1976,7 +1976,7 @@ body.admin-warm-theme .unit-dir-status-pill {
 }
 
 body.admin-warm-theme .unit-dir-status-pill--paid {
-  background: #66C463;
+  background: #22C55E;
 }
 
 body.admin-warm-theme .unit-dir-status-pill--unpaid {
@@ -2186,6 +2186,286 @@ body.admin-warm-theme .btn-verify-reject:hover {
   background: #B91C1C;
   transform: translateY(-1px);
 }
+
+/* ============================================================================
+   12. Comprehensive Mobile, Tablet & Modal Responsiveness
+   ============================================================================ */
+body.admin-warm-theme *,
+body.admin-warm-theme *::before,
+body.admin-warm-theme *::after {
+  box-sizing: border-box;
+}
+
+body.admin-warm-theme .app-view-section,
+body.admin-warm-theme .ba-chart-box,
+body.admin-warm-theme .ba-chart-box canvas,
+body.admin-warm-theme .chart-container canvas {
+  max-width: 100%;
+}
+
+@media (max-width: 1120px) {
+  body.admin-warm-theme .header-owner-name {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 960px) {
+  body.admin-warm-theme .tararent-settings-shell {
+    grid-template-columns: 1fr !important;
+    gap: 18px !important;
+  }
+  body.admin-warm-theme .tararent-settings-nav {
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    padding: 12px !important;
+    gap: 8px !important;
+  }
+  body.admin-warm-theme .tararent-settings-nav-btn {
+    flex: 1 1 160px !important;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 768px) {
+  /* Tenant Detail Modal Mobile Spacing */
+  body.admin-warm-theme .td-clay-card {
+    padding: 18px 16px !important;
+  }
+  body.admin-warm-theme .td-vertical-divider {
+    display: none !important;
+  }
+
+  /* Responsive Card Conversion for Owner Data Tables */
+  body.admin-warm-theme #paneArchivedTenants .archived-table-wrapper,
+  body.admin-warm-theme #panePendingPayments .maintenance-completed-card,
+  body.admin-warm-theme #panePaymentHistory .maintenance-completed-card,
+  body.admin-warm-theme #paneCompletedTickets .maintenance-completed-card,
+  body.admin-warm-theme #paneReviewedReports .maintenance-completed-card {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+
+  body.admin-warm-theme #paneArchivedTenants .rc-archived-scroll-wrap,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table-wrap,
+  body.admin-warm-theme #panePaymentHistory .maintenance-completed-card > div,
+  body.admin-warm-theme #paneCompletedTickets .maintenance-completed-card > div,
+  body.admin-warm-theme #paneReviewedReports .maintenance-completed-card > div {
+    overflow: visible !important;
+  }
+
+  body.admin-warm-theme .rc-archived-table,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table,
+  body.admin-warm-theme #panePaymentHistory table,
+  body.admin-warm-theme #paneCompletedTickets table,
+  body.admin-warm-theme #paneReviewedReports table {
+    display: block !important;
+    width: 100% !important;
+    table-layout: auto !important;
+    min-width: 0 !important;
+  }
+
+  body.admin-warm-theme .rc-archived-table thead,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table thead,
+  body.admin-warm-theme #panePaymentHistory table thead,
+  body.admin-warm-theme #paneCompletedTickets table thead,
+  body.admin-warm-theme #paneReviewedReports table thead {
+    display: none !important;
+  }
+
+  body.admin-warm-theme .rc-archived-table tbody,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody,
+  body.admin-warm-theme #panePaymentHistory table tbody,
+  body.admin-warm-theme #paneCompletedTickets table tbody,
+  body.admin-warm-theme #paneReviewedReports table tbody {
+    display: flex !important;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+  }
+
+  body.admin-warm-theme .rc-archived-table tbody tr,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr,
+  body.admin-warm-theme #panePaymentHistory table tbody tr,
+  body.admin-warm-theme #paneCompletedTickets table tbody tr,
+  body.admin-warm-theme #paneReviewedReports table tbody tr {
+    display: block !important;
+    background: #FCF9F4 !important;
+    border: 1.5px solid rgba(86, 56, 14, 0.22) !important;
+    border-radius: 14px;
+    padding: 12px 14px;
+    box-shadow: 0 4px 12px rgba(48, 35, 19, 0.08);
+    width: 100%;
+  }
+
+  body.admin-warm-theme .rc-archived-table tbody tr td,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td,
+  body.admin-warm-theme #panePaymentHistory table tbody tr td,
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td,
+  body.admin-warm-theme #paneReviewedReports table tbody tr td {
+    display: flex !important;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100% !important;
+    max-width: none !important;
+    min-width: 0 !important;
+    padding: 8px 0 !important;
+    border-bottom: 1px dashed rgba(86, 56, 14, 0.16);
+    text-align: right !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    word-break: break-word;
+  }
+
+  body.admin-warm-theme .rc-archived-table tbody tr td:last-child,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td:last-child,
+  body.admin-warm-theme #panePaymentHistory table tbody tr td:last-child,
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:last-child,
+  body.admin-warm-theme #paneReviewedReports table tbody tr td:last-child {
+    border-bottom: none;
+  }
+
+  body.admin-warm-theme .rc-archived-table tbody tr td::before,
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td::before,
+  body.admin-warm-theme #panePaymentHistory table tbody tr td::before,
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td::before,
+  body.admin-warm-theme #paneReviewedReports table tbody tr td::before {
+    font-size: 11px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #7A6245;
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  /* Empty State Rows Inside Converted Tables */
+  body.admin-warm-theme :is(.rc-archived-table, #panePendingPayments .pending-payments-table, #panePaymentHistory table, #paneCompletedTickets table, #paneReviewedReports table) tbody tr td[colspan] {
+    display: block !important;
+    text-align: center !important;
+    padding: 28px 14px !important;
+    border-bottom: none !important;
+  }
+  body.admin-warm-theme :is(.rc-archived-table, #panePendingPayments .pending-payments-table, #panePaymentHistory table, #paneCompletedTickets table, #paneReviewedReports table) tbody tr td[colspan]::before {
+    display: none !important;
+    content: none !important;
+  }
+
+  /* Un-truncate wrapped fields on mobile cards */
+  body.admin-warm-theme .rc-archived-table td .truncate,
+  body.admin-warm-theme .rc-archived-table td.truncate,
+  body.admin-warm-theme #panePaymentHistory table td div,
+  body.admin-warm-theme #paneCompletedTickets table td div,
+  body.admin-warm-theme #paneReviewedReports table td div {
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    word-break: break-word;
+  }
+
+  /* Column Labels per Table */
+  body.admin-warm-theme .rc-archived-table tbody tr td:nth-child(1)::before { content: "Tenant Name"; }
+  body.admin-warm-theme .rc-archived-table tbody tr td:nth-child(2)::before { content: "Unit Number"; }
+  body.admin-warm-theme .rc-archived-table tbody tr td:nth-child(3)::before { content: "Email"; }
+  body.admin-warm-theme .rc-archived-table tbody tr td:nth-child(4)::before { content: "Contact"; }
+  body.admin-warm-theme .rc-archived-table tbody tr td:nth-child(5)::before { content: "Move-In"; }
+  body.admin-warm-theme .rc-archived-table tbody tr td:nth-child(6)::before { content: "Move-Out"; }
+
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td:nth-child(1)::before { content: "Tenant"; }
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td:nth-child(2)::before { content: "Unit"; }
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td:nth-child(3)::before { content: "Amount Due"; }
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td:nth-child(4)::before { content: "Submitted"; }
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td:nth-child(5)::before { content: "Method / Ref"; }
+  body.admin-warm-theme #panePendingPayments .pending-payments-table tbody tr td:nth-child(6)::before { content: "Status"; }
+
+  body.admin-warm-theme #panePaymentHistory table tbody tr td:nth-child(1)::before { content: "Ref No."; }
+  body.admin-warm-theme #panePaymentHistory table tbody tr td:nth-child(2)::before { content: "Tenant"; }
+  body.admin-warm-theme #panePaymentHistory table tbody tr td:nth-child(3)::before { content: "Unit"; }
+  body.admin-warm-theme #panePaymentHistory table tbody tr td:nth-child(4)::before { content: "Details"; }
+  body.admin-warm-theme #panePaymentHistory table tbody tr td:nth-child(5)::before { content: "Verified"; }
+  body.admin-warm-theme #panePaymentHistory table tbody tr td:nth-child(6)::before { content: "Status"; }
+
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:nth-child(1)::before { content: "Ticket No."; }
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:nth-child(2)::before { content: "Tenant"; }
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:nth-child(3)::before { content: "Unit"; }
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:nth-child(4)::before { content: "Issue"; }
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:nth-child(5)::before { content: "Submitted"; }
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:nth-child(6)::before { content: "Priority"; }
+  body.admin-warm-theme #paneCompletedTickets table tbody tr td:nth-child(7)::before { content: "Status"; }
+
+  body.admin-warm-theme #paneReviewedReports table tbody tr td:nth-child(1)::before { content: "Request No."; }
+  body.admin-warm-theme #paneReviewedReports table tbody tr td:nth-child(2)::before { content: "Tenant"; }
+  body.admin-warm-theme #paneReviewedReports table tbody tr td:nth-child(3)::before { content: "Unit"; }
+  body.admin-warm-theme #paneReviewedReports table tbody tr td:nth-child(4)::before { content: "Request"; }
+  body.admin-warm-theme #paneReviewedReports table tbody tr td:nth-child(5)::before { content: "Submitted"; }
+  body.admin-warm-theme #paneReviewedReports table tbody tr td:nth-child(6)::before { content: "Status"; }
+}
+
+@media (max-width: 640px) {
+  /* Payment History Toolbar Stack */
+  body.admin-warm-theme #panePaymentHistory .kanban-toolbar > div:last-child {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch !important;
+  }
+  body.admin-warm-theme #panePaymentHistory .kanban-toolbar > div:last-child > div,
+  body.admin-warm-theme #panePaymentHistory .kanban-toolbar > div:last-child > button,
+  body.admin-warm-theme #panePaymentHistory #paymentFilterCountBadge {
+    width: 100%;
+    min-width: 0 !important;
+    min-height: 42px;
+    text-align: center;
+  }
+  body.admin-warm-theme #panePaymentHistory .kanban-filter-wrap,
+  body.admin-warm-theme #panePaymentHistory .kanban-filter-select,
+  body.admin-warm-theme #panePaymentHistory #paymentHistorySearchInput {
+    width: 100% !important;
+    min-width: 0 !important;
+    min-height: 42px;
+    font-size: 16px !important;
+  }
+
+  /* Responsive Modals & Form Controls */
+  body.admin-warm-theme .modal-backdrop {
+    padding: 12px !important;
+  }
+  body.admin-warm-theme .clay-modal,
+  body.admin-warm-theme .ticket-details-modal-box,
+  body.admin-warm-theme .archived-modal-box,
+  body.admin-warm-theme .moveout-modal-box {
+    width: 95% !important;
+    max-width: 100% !important;
+    max-height: 90vh !important;
+    overflow-y: auto !important;
+    padding: 20px 16px !important;
+    border-radius: 18px !important;
+  }
+  body.admin-warm-theme :is(#paymentDetailsModal, #configureRentModal, #ticketDetailsModal, #announcementModal) div[style*="grid-template-columns"] {
+    grid-template-columns: 1fr !important;
+  }
+  body.admin-warm-theme #pdActionButtonsRow {
+    flex-direction: column !important;
+    align-items: stretch !important;
+  }
+  body.admin-warm-theme #pdActionButtonsRow > button,
+  body.admin-warm-theme #configureRentForm button[type="submit"],
+  body.admin-warm-theme #configureRentForm button[type="button"] {
+    width: 100% !important;
+    min-height: 44px;
+    justify-content: center;
+  }
+  body.admin-warm-theme .clay-modal :is(input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select, textarea),
+  body.admin-warm-theme .ticket-details-modal-box :is(input, select, textarea) {
+    font-size: 16px !important;
+    min-height: 42px;
+  }
+}
+
 
 
 

@@ -17,6 +17,40 @@ class Auth {
     private const SAVED_LOGIN_COOKIE = 'tararent_saved_login';
     private const REMEMBER_TTL_SECONDS = 2592000; // 30 days
 
+    public const INACTIVITY_TIMEOUT_SECONDS = 600; // 10 minutes
+    public const INACTIVITY_WARNING_GRACE_SECONDS = 20; // 15s countdown + 5s network buffer
+
+    private static ?string $terminationReason = null;
+    private static bool $sessionValidatedThisRequest = false;
+
+    /**
+     * Return reason why the last session check invalidated authentication ('inactivity', 'session_replaced', 'deactivated', or null).
+     */
+    public static function getTerminationReason(): ?string {
+        return self::$terminationReason;
+    }
+
+    /**
+     * Pure helper for inactivity expiry evaluation.
+     */
+    public static function isSessionExpired(int $lastActivity, ?int $now = null, ?int $maxIdleSeconds = null): bool {
+        $currentTime = $now ?? time();
+        $limit = $maxIdleSeconds ?? (self::INACTIVITY_TIMEOUT_SECONDS + self::INACTIVITY_WARNING_GRACE_SECONDS);
+        return ($currentTime - $lastActivity) > $limit;
+    }
+
+    /**
+     * Constant-time comparison between a session's token and the DB active_session_token.
+     */
+    public static function validateTokenMatch(string $sessionToken, string $dbToken): bool {
+        $s = trim($sessionToken);
+        $d = trim($dbToken);
+        if ($s === '' || $d === '') {
+            return false;
+        }
+        return hash_equals($d, $s);
+    }
+
     /**
      * Derive a stable server-side HMAC key for Remember Me cookies without altering schema.
      */
@@ -72,6 +106,44 @@ class Auth {
         $_SESSION['phone']       = $user['phone'];
         $_SESSION['unit_id']     = !empty($user['unit_id']) ? (int)$user['unit_id'] : null;
         $_SESSION['unit_number'] = $user['unit_number'] ?? null;
+        $_SESSION['user']        = $user;
+    }
+
+    /**
+     * Establish an authenticated per-device session, issuing a unique cryptographic token
+     * stored both in users.active_session_token (auto-invalidating any prior device for this user)
+     * and in $_SESSION['session_token'], plus setting initial $_SESSION['last_activity'].
+     */
+    public static function establishAuthenticatedSession(PDO $pdo, array $user, bool $regenerateId = true): string {
+        if ($regenerateId && PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+            session_regenerate_id(true);
+        }
+
+        self::populateSession($user);
+
+        $userId = (int)$user['id'];
+        $token = bin2hex(random_bytes(32)); // 64-char hex token
+        $stmt = $pdo->prepare("UPDATE users SET active_session_token = :tok WHERE id = :id");
+        $stmt->execute([
+            ':tok' => $token,
+            ':id'  => $userId,
+        ]);
+
+        $_SESSION['session_token'] = $token;
+        $_SESSION['last_activity'] = time();
+        self::$terminationReason = null;
+        self::$sessionValidatedThisRequest = true;
+
+        return $token;
+    }
+
+    /**
+     * Refresh the active session's server-side inactivity timestamp.
+     */
+    public static function touchActivity(): void {
+        if (session_status() === PHP_SESSION_ACTIVE && !empty($_SESSION['user_id'])) {
+            $_SESSION['last_activity'] = time();
+        }
     }
 
     /**
@@ -175,10 +247,7 @@ class Auth {
                 }
             }
 
-            if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
-                session_regenerate_id(true);
-            }
-            self::populateSession($user);
+            self::establishAuthenticatedSession($pdo, $user, true);
             return true;
         } catch (Throwable $e) {
             return false;
@@ -186,12 +255,75 @@ class Auth {
     }
 
     /**
-     * Check if a user is currently authenticated
+     * Check if a user is currently authenticated.
+     * Enforces single active device token matching and server-side inactivity expiration.
+     *
+     * @param bool $touchActivity When false (e.g. background session poll), validates without resetting last_activity
+     *                            and does not resurrect expired sessions from Remember Me cookies.
      */
-    public static function check(): bool {
+    public static function check(bool $touchActivity = true): bool {
+        if (self::$terminationReason !== null) {
+            return false;
+        }
+
         if (isset($_SESSION['user_id']) && !empty($_SESSION['user_id'])) {
+            $userId = (int)$_SESSION['user_id'];
+
+            if (self::$sessionValidatedThisRequest) {
+                if ($touchActivity) {
+                    self::touchActivity();
+                }
+                return true;
+            }
+
+            // 1. Server-side inactivity timeout check
+            if (isset($_SESSION['last_activity']) && self::isSessionExpired((int)$_SESSION['last_activity'])) {
+                self::$terminationReason = 'inactivity';
+                self::logout(true);
+                return false;
+            }
+
+            // 2. Single-device-per-account token validation against users.active_session_token
+            $sessionToken = (string)($_SESSION['session_token'] ?? '');
+            try {
+                $pdo = Database::getConnection();
+                $stmt = $pdo->prepare("SELECT active_session_token, is_active FROM users WHERE id = :id LIMIT 1");
+                $stmt->execute([':id' => $userId]);
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+                if (!$row || !filter_var($row['is_active'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                    self::$terminationReason = 'deactivated';
+                    self::logout(false);
+                    return false;
+                }
+
+                $dbToken = (string)($row['active_session_token'] ?? '');
+                if ($dbToken !== '' && !self::validateTokenMatch($sessionToken, $dbToken)) {
+                    self::$terminationReason = 'session_replaced';
+                    self::logout(false);
+                    return false;
+                }
+                if ($sessionToken === '' || $dbToken === '') {
+                    self::$terminationReason = $dbToken !== '' ? 'session_replaced' : 'unauthorized';
+                    self::logout(false);
+                    return false;
+                }
+            } catch (Throwable $e) {
+                error_log('[Auth::check] Token verification error: ' . $e->getMessage());
+                return false;
+            }
+
+            self::$sessionValidatedThisRequest = true;
+            if (!isset($_SESSION['last_activity']) || $touchActivity) {
+                self::touchActivity();
+            }
             return true;
         }
+
+        if (!$touchActivity) {
+            return false;
+        }
+
         return self::resumeFromRememberCookie();
     }
 
@@ -231,12 +363,75 @@ class Auth {
     }
 
     /**
+     * Build the login redirect URL with the termination reason query param when applicable.
+     */
+    public static function getLoginRedirectUrl(): string {
+        return match (self::$terminationReason) {
+            'session_replaced' => 'login.php?msg=session_replaced',
+            'inactivity'       => 'login.php?msg=inactivity',
+            'deactivated'      => 'login.php?msg=deactivated',
+            default            => 'login.php',
+        };
+    }
+
+    /**
      * Require authentication; redirect to login if guest
      */
     public static function requireAuth(): void {
-        if (!self::check()) {
-            header('Location: login.php');
+        if (!self::check(true)) {
+            header('Location: ' . self::getLoginRedirectUrl());
             exit;
+        }
+    }
+
+    /**
+     * Require authentication for JSON API endpoints and emit structured 401/403 codes.
+     */
+    public static function requireAuthJson(?string $requiredRole = null): void {
+        if (!self::check(true)) {
+            if (!headers_sent()) {
+                header('Content-Type: application/json; charset=UTF-8');
+                http_response_code(401);
+            }
+            $reason = self::$terminationReason;
+            $code = match ($reason) {
+                'session_replaced' => 'SESSION_REPLACED',
+                'inactivity'       => 'INACTIVITY_TIMEOUT',
+                'deactivated'      => 'ACCOUNT_DEACTIVATED',
+                default            => 'UNAUTHORIZED',
+            };
+            $message = match ($reason) {
+                'session_replaced' => 'You have been logged out because your account was signed in on another device.',
+                'inactivity'       => 'You were logged out due to inactivity.',
+                'deactivated'      => 'This account has been deactivated or removed by property management.',
+                default            => 'Authentication required. Please log in again.',
+            };
+            echo json_encode([
+                'success'  => false,
+                'code'     => $code,
+                'message'  => $message,
+                'redirect' => self::getLoginRedirectUrl(),
+            ]);
+            exit;
+        }
+
+        if ($requiredRole !== null) {
+            $role = strtolower((string)($_SESSION['role'] ?? ''));
+            $allowed = ($requiredRole === 'landlord')
+                ? in_array($role, ['landlord', 'admin'], true)
+                : ($role === strtolower($requiredRole));
+            if (!$allowed) {
+                if (!headers_sent()) {
+                    header('Content-Type: application/json; charset=UTF-8');
+                    http_response_code(403);
+                }
+                echo json_encode([
+                    'success' => false,
+                    'code'    => 'FORBIDDEN',
+                    'message' => 'Access denied.',
+                ]);
+                exit;
+            }
         }
     }
 
@@ -353,11 +548,7 @@ class Auth {
             }
         }
 
-        if (PHP_SAPI !== 'cli' && session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
-            session_regenerate_id(true);
-        }
-
-        self::populateSession($user);
+        self::establishAuthenticatedSession($pdo, $user, true);
 
         if ($rememberMe) {
             self::issueRememberCookies($user, $username);
@@ -381,12 +572,32 @@ class Auth {
     }
 
     /**
-     * Terminate session and log user out
+     * Terminate session and log user out.
+     *
+     * @param bool $clearDbToken Set false when logging out a superseded session so the newer device's token stays intact.
      */
-    public static function logout(): void {
+    public static function logout(bool $clearDbToken = true): void {
         if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
             session_start();
         }
+
+        $userId = (int)($_SESSION['user_id'] ?? 0);
+        $sessionToken = (string)($_SESSION['session_token'] ?? '');
+
+        if ($clearDbToken && $userId > 0 && $sessionToken !== '') {
+            try {
+                $pdo = Database::getConnection();
+                $stmt = $pdo->prepare("UPDATE users SET active_session_token = NULL WHERE id = :id AND active_session_token = :tok");
+                $stmt->execute([
+                    ':id'  => $userId,
+                    ':tok' => $sessionToken,
+                ]);
+            } catch (Throwable $e) {
+                error_log('[Auth::logout] Failed to clear active_session_token: ' . $e->getMessage());
+            }
+        }
+
+        self::$sessionValidatedThisRequest = false;
         $_SESSION = [];
         self::clearRememberCookies(false);
         if (ini_get("session.use_cookies") && PHP_SAPI !== 'cli' && !headers_sent()) {

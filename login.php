@@ -32,6 +32,10 @@ if (isset($_GET['msg']) && $_GET['msg'] === 'archived') {
     $errorMessage = 'This account has been archived as the move-out process is complete.';
 } elseif (isset($_GET['msg']) && $_GET['msg'] === 'deactivated') {
     $errorMessage = 'This account has been deactivated or removed by property management.';
+} elseif (isset($_GET['msg']) && $_GET['msg'] === 'session_replaced') {
+    $errorMessage = 'You have been logged out because your account was signed in on another device.';
+} elseif (isset($_GET['msg']) && $_GET['msg'] === 'inactivity') {
+    $errorMessage = 'You were logged out due to inactivity.';
 }
 
 $savedLogin = Auth::getSavedLoginIdentifier();

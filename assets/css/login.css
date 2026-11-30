@@ -883,6 +883,21 @@ body {
     width: 100%;
     max-width: 250px;
   }
+
+  .face-cam-card {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 400px) {
+  .face-cam-card {
+    height: 255px;
+  }
+
+  .face-oval-ring {
+    width: 145px;
+    height: 195px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

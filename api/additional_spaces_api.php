@@ -19,16 +19,12 @@ if ($requestMethod === 'OPTIONS') {
     exit;
 }
 
-if (!Auth::check()) {
-    http_response_code(401);
-    echo json_encode([
-        'status' => 'error',
-        'message' => 'Please sign in to access additional rental spaces.'
-    ]);
-    exit;
-}
+Auth::requireAuthJson();
 
 $currentUser = Auth::user();
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 $pdo = Database::getConnection();
 
 try {

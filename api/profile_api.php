@@ -20,17 +20,13 @@ if ($requestMethod === 'OPTIONS') {
 }
 
 // Authentication Check: All authenticated users can access their own profile
-if (!Auth::check()) {
-    http_response_code(401);
-    echo json_encode([
-        'status' => 'error',
-        'message' => 'Unauthorized: Please log in to manage your profile.'
-    ]);
-    exit;
-}
+Auth::requireAuthJson();
 
 $currentUser = Auth::user();
 $userId = (int)$currentUser['id'];
+if ($requestMethod === 'GET' && session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 $pdo = Database::getConnection();
 
 try {

@@ -29,10 +29,9 @@ try {
 
         // Action 1: Landlord Updates Ticket Status / Cost / Reply
         if ($action === 'update_ticket' || $action === 'reply_ticket' || $action === 'update_status') {
-            if (!Auth::isLandlord()) {
-                http_response_code(403);
-                echo json_encode(['status' => 'error', 'message' => 'Unauthorized action.']);
-                exit;
+            Auth::requireAuthJson('landlord');
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
             }
 
             $ticketId = (int)($input['ticket_id'] ?? 0);
@@ -205,6 +204,9 @@ try {
         AccessControl::requireVerifiedTenantJson($pdo);
 
         $tenantUser = Auth::user();
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         $tenantId = (int)$tenantUser['id'];
 
         // Enforce Moved-Out / Unpaid Ex-Tenant restriction
@@ -415,7 +417,11 @@ try {
     }
 
     if ($requestMethod === 'GET') {
+        Auth::requireAuthJson();
         $currentUser = Auth::user();
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
         $ticketId = isset($_GET['id']) ? (int)$_GET['id'] : (isset($_GET['ticket_id']) ? (int)$_GET['ticket_id'] : 0);
 
         $normalizeStatus = function($st) {

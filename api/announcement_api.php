@@ -22,17 +22,13 @@ if ($requestMethod === 'OPTIONS') {
 }
 
 // Security Check: Landlord Only
-if (!Auth::isLandlord()) {
-    http_response_code(403);
-    echo json_encode([
-        'status' => 'error',
-        'message' => 'Unauthorized: Only the property owner has permission to manage announcements.'
-    ]);
-    exit;
-}
+Auth::requireAuthJson('landlord');
 
 $pdo = Database::getConnection();
 $currentUser = Auth::user();
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 $ownerId = $currentUser ? (int)$currentUser['id'] : 1;
 
 try {

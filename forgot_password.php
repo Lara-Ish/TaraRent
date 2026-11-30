@@ -898,6 +898,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       from { opacity: 0; transform: translateY(6px); }
       to { opacity: 1; transform: translateY(0); }
     }
+
+    @media (max-width: 540px) {
+      body {
+        padding: 16px 12px;
+        align-items: flex-start;
+      }
+      .tararent-brown-card {
+        padding: 24px 18px 22px;
+        border-radius: 22px;
+      }
+      .tararent-input {
+        font-size: 16px;
+        min-height: 44px;
+        padding: 10px 14px;
+      }
+      .tararent-code-input {
+        font-size: 1.35rem;
+        letter-spacing: 0.28em;
+        padding: 11px 12px;
+      }
+      .tararent-pill-btn {
+        min-height: 44px;
+        width: 100%;
+      }
+    }
   </style>
 </head>
 <body>

@@ -355,6 +355,38 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
       letter-spacing: 6px;
       text-align: center;
     }
+
+    .login-wrapper,
+    .login-clay-card {
+      box-sizing: border-box;
+      max-width: 100%;
+    }
+
+    @media (max-width: 540px) {
+      .login-wrapper {
+        padding: 16px 12px;
+        align-items: flex-start;
+      }
+      .login-clay-card {
+        padding: 26px 18px;
+        border-radius: 22px;
+      }
+      .login-heading {
+        font-size: 23px;
+      }
+      .code-input-field {
+        font-size: 18px;
+        letter-spacing: 4px;
+      }
+      .login-clay-card input {
+        font-size: 16px;
+        min-height: 44px;
+      }
+      .login-clay-card button[type="submit"] {
+        min-height: 44px;
+        width: 100%;
+      }
+    }
   </style>
 </head>
 <body>
