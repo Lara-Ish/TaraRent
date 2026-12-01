@@ -50,7 +50,15 @@ if ($tenantStatus['mode'] === 'deactivated') {
 $freshUser = $tenantStatus['user'];
 $user = $freshUser;
 $isTenantVerified = $tenantStatus['is_verified'];
-$isMovedOutTenant = ($tenantStatus['mode'] === 'debt_collection');
+$isMovedOutTenant = ($tenantStatus['mode'] === 'debt_collection')
+    || !empty($tenantStatus['is_moved_out'])
+    || in_array(strtolower(trim((string)($user['rental_status'] ?? 'active'))), ['moved_out', 'moved out', 'archived'], true)
+    || !empty($user['move_out_date']);
+$mustChangePassword = AccessControl::toBoolean($user['must_change_password'] ?? ($_SESSION['must_change_password'] ?? false));
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $mustChangePassword) {
+    Auth::emitPasswordChangeRequiredJson();
+}
 
 // Rule 3: Debt Collection Mode (Moved Out & Unpaid)
 // Restrict access exclusively to the Dashboard (for viewing history) and the Upload Payment page.
@@ -192,6 +200,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['action']) && $_POST[
         $paymentType = 'Advance Deposit';
     } elseif (strcasecmp($paymentTypeInput, 'Additional Space') === 0) {
         $paymentType = 'Additional Space';
+    }
+
+    // Reject Advance Payment & Advance Deposit submissions for moved-out tenant accounts
+    if ($isMovedOutTenant && (
+        $isAdvancePayment
+        || strcasecmp($paymentType, 'Advance Payment') === 0
+        || strcasecmp($paymentType, 'Advance Deposit') === 0
+        || strcasecmp($paymentTypeInput, 'Advance Payment') === 0
+        || strcasecmp($paymentTypeInput, 'Advance Deposit') === 0
+    )) {
+        $blockedMsg = 'Advance payment and advance deposit are not available for moved-out accounts. Please settle your remaining balance only.';
+        $wantsJson = (!empty($_SERVER['HTTP_ACCEPT']) && str_contains($_SERVER['HTTP_ACCEPT'], 'application/json'))
+            || (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest');
+        if ($wantsJson) {
+            header('Content-Type: application/json; charset=UTF-8');
+            http_response_code(422);
+            echo json_encode(['status' => 'error', 'code' => 'MOVED_OUT_ADVANCE_NOT_ALLOWED', 'message' => $blockedMsg]);
+        } else {
+            header('Location: tenant_portal.php?section=tenantPayments&error=moved_out_advance_blocked');
+        }
+        exit;
     }
 
     // Embed reference number into payment_method string if supplied and not already present
@@ -640,7 +669,11 @@ if (empty($allTenantPayments)) {
         $amtDue = (float)($p['amount_due'] ?? 0.0);
         $amtPaid = (float)($p['amount_paid'] ?? 0.0);
 
-        if ($pStatus !== 'pending_setup') {
+        $isUnpaidDepositForMovedOut = $isMovedOutTenant
+            && ($pTypeLower === 'advance deposit')
+            && !in_array($pStatus, ['approved', 'verified', 'paid'], true);
+
+        if ($pStatus !== 'pending_setup' && !$isUnpaidDepositForMovedOut) {
             if ($pTypeLower !== 'advance payment') {
                 $totalBilledDue += $amtDue;
             }
@@ -650,7 +683,7 @@ if (empty($allTenantPayments)) {
         }
 
         $rowRemaining = max(0.0, $amtDue - $amtPaid);
-        $isBillUnsettled = ($pTypeLower !== 'advance payment') && (
+        $isBillUnsettled = ($pTypeLower !== 'advance payment') && !$isUnpaidDepositForMovedOut && (
             in_array($pStatus, ['unpaid', 'overdue', 'rejected', 'pending_setup'], true)
             || ($pStatus === 'pending' && $rowRemaining > 0.01)
             || ($pStatus !== 'approved' && $rowRemaining > 0.01)
@@ -772,8 +805,153 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
   <link rel="stylesheet" href="assets/css/tenant_theme.css?v=20261130f">
   <script src="assets/js/sidebar.js?v=20261112b"></script>
 
-  <!-- Dedicated OCR Library (Tesseract.js) -->
+  <!-- Dedicated OCR Library (Tesseract.js) & QR Code Scanner (jsQR) -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+  <script>
+    window.__idOcrArtifacts = { qrText: '', colorBlob: null, inkBlob: null, nameZoneInkBlob: null, wideInfoBlob: null };
+
+    window.awaitCanvasBlob = function(canvasEl, mimeType, quality) {
+      return new Promise(function(resolve) {
+        if (!canvasEl || typeof canvasEl.toBlob !== 'function') {
+          resolve(null);
+          return;
+        }
+        canvasEl.toBlob(function(blob) {
+          resolve(blob || null);
+        }, mimeType || 'image/png', quality);
+      });
+    };
+
+    window.formatDecodedIdQrText = function(rawQr) {
+      const txt = String(rawQr || '').trim();
+      if (!txt) return '';
+      const labelMap = {
+        lname: 'LAST NAME', lastname: 'LAST NAME', surname: 'LAST NAME',
+        fname: 'GIVEN NAMES', firstname: 'GIVEN NAMES', givenname: 'GIVEN NAMES', givennames: 'GIVEN NAMES',
+        mname: 'MIDDLE NAME', middlename: 'MIDDLE NAME',
+        dob: 'DATE OF BIRTH', birthdate: 'DATE OF BIRTH', birthday: 'DATE OF BIRTH', dateofbirth: 'DATE OF BIRTH',
+        fullname: 'FULL NAME', name: 'FULL NAME'
+      };
+      try {
+        const obj = JSON.parse(txt);
+        if (obj && typeof obj === 'object') {
+          const lines = [];
+          const walk = function(node) {
+            if (!node || typeof node !== 'object') return;
+            for (const entry of Object.entries(node)) {
+              const k = entry[0];
+              const v = entry[1];
+              if (v !== null && typeof v === 'object') {
+                walk(v);
+              } else if (v !== null && v !== undefined && String(v).trim() !== '') {
+                const mapped = labelMap[String(k).toLowerCase()] || String(k);
+                lines.push(mapped + ': ' + String(v).trim());
+              }
+            }
+          };
+          walk(obj);
+          if (lines.length > 0) {
+            return 'PHILSYS_QR_VERIFIED\n' + lines.join('\n');
+          }
+        }
+      } catch (_) {}
+      if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(txt)) {
+        try {
+          const b64 = txt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+          const jsonStr = decodeURIComponent(escape(atob(b64)));
+          if (jsonStr && jsonStr.trim().startsWith('{')) {
+            return window.formatDecodedIdQrText(jsonStr);
+          }
+        } catch (_) {}
+      }
+      if (/[\s,:;=\n]/.test(txt) && /[A-Za-z]{2,}/.test(txt) && txt.length <= 2000) {
+        return 'ID_QR_DATA\n' + txt;
+      }
+      return '';
+    };
+
+    window.idOcrHasUsefulFields = function(text) {
+      const t = String(text || '');
+      if (t.indexOf('PHILSYS_QR_VERIFIED') !== -1) return true;
+      const hasYear = /(?:19|20)\d{2}/.test(t);
+      const wordCount = (t.match(/[A-Za-z]{2,}/g) || []).length;
+      return hasYear && wordCount >= 5;
+    };
+
+    window.runComprehensiveIdOcr = async function(rawFile, fallbackBlob, timeoutMs) {
+      const artifacts = window.__idOcrArtifacts || {};
+      const chunks = [];
+      if (artifacts.qrText) {
+        chunks.push(artifacts.qrText);
+      }
+      if (!window.Tesseract) {
+        return chunks.join('\n');
+      }
+
+      const targets = [];
+      if (artifacts.nameZoneInkBlob) targets.push(artifacts.nameZoneInkBlob);
+      if (artifacts.inkBlob) targets.push(artifacts.inkBlob);
+      if (artifacts.wideInfoBlob) targets.push(artifacts.wideInfoBlob);
+      if (artifacts.colorBlob) targets.push(artifacts.colorBlob);
+      if (targets.length === 0 && fallbackBlob) targets.push(fallbackBlob);
+      if (targets.length === 0 && rawFile) targets.push(rawFile);
+
+      const perPassTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 20000;
+      let sharedWorker = null;
+      if (typeof window.Tesseract.createWorker === 'function') {
+        try {
+          const workerPromise = window.Tesseract.createWorker('eng');
+          const initTimeout = new Promise(function(_, reject) {
+            setTimeout(function() { reject(new Error('OCR Worker Timeout')); }, perPassTimeout);
+          });
+          sharedWorker = await Promise.race([workerPromise, initTimeout]);
+        } catch (wErr) {
+          console.warn('OCR worker init fallback:', wErr);
+          sharedWorker = null;
+        }
+      }
+
+      const runPass = async function(target) {
+        const ocrPromise = sharedWorker
+          ? sharedWorker.recognize(target)
+          : window.Tesseract.recognize(target, 'eng');
+        const timerPromise = new Promise(function(_, reject) {
+          setTimeout(function() { reject(new Error('OCR Timeout')); }, perPassTimeout);
+        });
+        const res = await Promise.race([ocrPromise, timerPromise]);
+        return (res && res.data && res.data.text) ? res.data.text.trim() : '';
+      };
+
+      try {
+        for (const target of targets) {
+          try {
+            const txt = await runPass(target);
+            if (txt) chunks.push(txt);
+          } catch (err) {
+            console.warn('ID OCR pass notice:', err);
+          }
+        }
+
+        let combined = chunks.filter(Boolean).join('\n');
+        if (rawFile && targets.indexOf(rawFile) === -1 && !window.idOcrHasUsefulFields(combined)) {
+          try {
+            const rawTxt = await runPass(rawFile);
+            if (rawTxt) chunks.push(rawTxt);
+            combined = chunks.filter(Boolean).join('\n');
+          } catch (errRaw) {
+            console.warn('ID OCR raw fallback notice:', errRaw);
+          }
+        }
+
+        return combined;
+      } finally {
+        if (sharedWorker && typeof sharedWorker.terminate === 'function') {
+          try { await sharedWorker.terminate(); } catch (_) {}
+        }
+      }
+    };
+  </script>
 
   <!-- face-api.js for 68-Point Facial Landmark Tracking (Local with CDN fallback) -->
   <script src="assets/js/face-api.min.js"></script>
@@ -1602,6 +1780,113 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
         font-size: 16px;
       }
     }
+    .clay-toast {
+      z-index: 100400 !important;
+    }
+    .rc-pwd-input-wrap {
+      position: relative !important;
+      width: 100% !important;
+      display: flex !important;
+      align-items: center !important;
+    }
+    .rc-pwd-input-wrap > input.tararent-settings-input,
+    .rc-pwd-input-wrap > input {
+      width: 100% !important;
+      padding-right: 42px !important;
+      box-sizing: border-box !important;
+      margin: 0 !important;
+    }
+    .rc-pwd-toggle-btn {
+      position: absolute !important;
+      right: 12px !important;
+      top: 50% !important;
+      transform: translateY(-50%) !important;
+      background: transparent !important;
+      border: none !important;
+      color: #5C4028 !important;
+      cursor: pointer !important;
+      padding: 4px !important;
+      margin: 0 !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+      border-radius: 6px !important;
+      z-index: 2 !important;
+      line-height: 1 !important;
+      transition: color 0.15s ease, background-color 0.15s ease !important;
+    }
+    .rc-pwd-toggle-btn:hover {
+      color: #3E2723 !important;
+      background: rgba(92, 64, 40, 0.12) !important;
+    }
+    .rc-pwd-toggle-btn i,
+    .rc-pwd-toggle-btn svg {
+      width: 18px !important;
+      height: 18px !important;
+      pointer-events: none !important;
+      display: block !important;
+    }
+    .rc-pwd-rules {
+      margin: 8px 0 0 0;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: rgba(245, 238, 224, 0.72);
+      border: 1px solid rgba(184, 155, 114, 0.35);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .rc-pwd-rule-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: #7A6245;
+      transition: color 0.15s ease;
+    }
+    .rc-pwd-rule-item.is-met {
+      color: #047857;
+    }
+    .rc-pwd-rule-dot {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      font-size: 13px;
+      line-height: 1;
+    }
+    #firstLoginPasswordModal {
+      position: fixed;
+      inset: 0;
+      z-index: 100250;
+      background: rgba(20, 14, 8, 0.74);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      opacity: 1;
+      transition: opacity 0.25s ease;
+    }
+    #firstLoginPasswordModal.is-open {
+      display: flex;
+    }
+    #firstLoginPasswordModal.is-closing {
+      opacity: 0;
+    }
+    .rc-first-login-card {
+      width: 100%;
+      max-width: 460px;
+      background: linear-gradient(180deg, #FFFDF9 0%, #F8F0E3 100%);
+      border: 2px solid #B89B72;
+      border-radius: 24px;
+      padding: 28px 26px 24px;
+      box-shadow: 0 24px 60px rgba(24, 16, 8, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      color: #3E2723;
+      position: relative;
+    }
   </style>
   <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
   <script src="assets/js/lucide_init.js?v=20261112"></script>
@@ -2381,6 +2666,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                   elseif ($_GET['error'] === 'no_file') echo 'Please attach a payment receipt photo before submitting.';
                   elseif ($_GET['error'] === 'invalid_file_type') echo 'Only JPG, PNG, WEBP, or PDF receipt files are allowed.';
                   elseif ($_GET['error'] === 'invalid_reference') echo 'Invalid reference number. Numbers only are allowed.';
+                  elseif ($_GET['error'] === 'moved_out_advance_blocked') echo 'Advance payment and advance deposit are not available for moved-out accounts. Please settle your remaining balance only.';
                   else echo 'An error occurred while saving your payment. Please try again.';
                   ?>
                 </p>
@@ -2446,7 +2732,8 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                 <?php endif; ?>
 
                 <!-- Two Summary Boxes -->
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-md mx-auto mb-6">
+                <div class="grid grid-cols-1 <?= $isMovedOutTenant ? 'max-w-xs' : 'sm:grid-cols-2 max-w-md' ?> gap-4 mx-auto mb-6">
+                  <?php if (!$isMovedOutTenant): ?>
                   <!-- Advance Deposit -->
                   <div class="bg-white rounded-xl p-4 text-center shadow-md border border-[#8C6D43]/30">
                     <div class="text-xs font-semibold text-gray-700">Advance Deposit:</div>
@@ -2459,6 +2746,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                       <div class="text-xs font-black text-red-600 mt-0.5">Unpaid</div>
                     <?php endif; ?>
                   </div>
+                  <?php endif; ?>
 
                   <!-- Monthly Rent -->
                   <div class="bg-white rounded-xl p-4 text-center shadow-md border border-[#8C6D43]/30">
@@ -2505,15 +2793,21 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
 
                 <!-- Form: Multipart POST Form for Payment Proof Upload -->
                 <?php
-                $hasRealUnpaidBills = !empty($unpaidBills);
-                $defaultTargetPaymentId = $hasRealUnpaidBills ? (int)($unpaidBills[0]['id'] ?? 0) : 0;
+                $dropdownUnpaidBills = $isMovedOutTenant
+                    ? array_values(array_filter($unpaidBills, static function ($ub) {
+                        $t = strtolower(trim((string)($ub['payment_type'] ?? 'Rent')));
+                        return $t !== 'advance deposit' && $t !== 'advance payment';
+                    }))
+                    : $unpaidBills;
+                $hasRealUnpaidBills = !empty($dropdownUnpaidBills);
+                $defaultTargetPaymentId = $hasRealUnpaidBills ? (int)($dropdownUnpaidBills[0]['id'] ?? 0) : 0;
                 $defaultPaymentType = $hasRealUnpaidBills
-                    ? (!empty($unpaidBills[0]['payment_type']) ? (string)$unpaidBills[0]['payment_type'] : 'Rent')
-                    : 'Advance Payment';
+                    ? (!empty($dropdownUnpaidBills[0]['payment_type']) ? (string)$dropdownUnpaidBills[0]['payment_type'] : 'Rent')
+                    : ($isMovedOutTenant ? 'Rent' : 'Advance Payment');
                 $initialPayAmount = $hasRealUnpaidBills
-                    ? max(0.0, (float)($unpaidBills[0]['amount_due'] ?? 0.0) - (float)($unpaidBills[0]['amount_paid'] ?? 0.0))
-                    : $nextAdvanceRentAmount;
-                if ($initialPayAmount <= 0.01) {
+                    ? max(0.0, (float)($dropdownUnpaidBills[0]['amount_due'] ?? 0.0) - (float)($dropdownUnpaidBills[0]['amount_paid'] ?? 0.0))
+                    : ($isMovedOutTenant ? 0.00 : $nextAdvanceRentAmount);
+                if ($initialPayAmount <= 0.01 && !$isMovedOutTenant) {
                     $initialPayAmount = $nextAdvanceRentAmount;
                 }
                 ?>
@@ -2529,7 +2823,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                       <label for="payBillingMonth" class="block font-bold text-sm text-[#422B0B] mb-1.5" style="color: #422B0B !important;">Billing Month:</label>
                       <div class="relative">
                         <select id="payBillingMonth" name="billing_month" onchange="handleBillingMonthChange()" class="w-full bg-[#FFFDF8] text-[#3E2723] font-bold text-sm px-4 py-2.5 rounded-xl border border-[#8C6D43]/60 shadow-md focus:outline-none focus:ring-2 focus:ring-[#5E3F12] appearance-none pr-10 cursor-pointer <?= !$isTenantVerified ? 'opacity-60 cursor-not-allowed' : '' ?>" <?= !$isTenantVerified ? 'disabled' : '' ?>>
-                          <?php foreach ($unpaidBills as $idx => $ub): ?>
+                          <?php foreach ($dropdownUnpaidBills as $idx => $ub): ?>
                             <?php
                             $cycleDate = !empty($ub['billing_cycle']) ? $ub['billing_cycle'] : date('Y-m-01');
                             $cycleLabel = date('F Y', strtotime($cycleDate));
@@ -2544,6 +2838,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                               <?= htmlspecialchars($cycleLabel) ?> – <?= htmlspecialchars($pType) ?> (Php <?= number_format(max(0.0, $dueAmt), 2) ?>)
                             </option>
                           <?php endforeach; ?>
+                          <?php if (!$isMovedOutTenant): ?>
                           <option value="advance|<?= htmlspecialchars($advanceBillingCycle) ?>"
                                   data-id="0"
                                   data-type="Advance Payment"
@@ -2551,6 +2846,11 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                                   <?= !$hasRealUnpaidBills ? 'selected' : '' ?>>
                             Advance Payment — <?= htmlspecialchars(date('M Y', strtotime($advanceBillingCycle))) ?> (Php <?= number_format($nextAdvanceRentAmount, 2) ?>)
                           </option>
+                          <?php elseif (!$hasRealUnpaidBills): ?>
+                          <option value="" data-id="0" data-type="Rent" data-amount="0.00" disabled selected>
+                            No remaining unpaid balance to settle
+                          </option>
+                          <?php endif; ?>
                         </select>
                         <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3.5 text-[#7A6245]">
                           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 9l-7 7-7-7"></path></svg>
@@ -3780,14 +4080,24 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                       </button>
                     </div>
                   </div>
+                  <?php
+                    $resolvedSettingsIdType = trim((string)($user['id_type'] ?? ($user['pending_id_type'] ?? '')));
+                    $resolvedLastVerifDate = !empty($user['id_verified_at'])
+                      ? date('F d, Y', strtotime((string)$user['id_verified_at']))
+                      : (!empty($user['verified_at'])
+                        ? date('F d, Y', strtotime((string)$user['verified_at']))
+                        : (!empty($user['created_at']) && $isTenantVerified
+                          ? date('F d, Y', strtotime((string)$user['created_at']))
+                          : 'Pending Verification'));
+                  ?>
                   <div class="tararent-subcard-grid">
                     <div class="tararent-info-field">
                       <span class="tararent-field-label">Submitted ID Type</span>
-                      <span class="tararent-field-value"><?= htmlspecialchars($user['id_type'] ?? ($isTenantVerified ? 'Government ID' : 'None Uploaded')) ?></span>
+                      <span class="tararent-field-value" id="settingsSubmittedIdType"><?= htmlspecialchars($resolvedSettingsIdType !== '' ? $resolvedSettingsIdType : ($isTenantVerified ? 'Government ID' : 'None Uploaded')) ?></span>
                     </div>
                     <div class="tararent-info-field">
                       <span class="tararent-field-label">Date of Last Verification</span>
-                      <span class="tararent-field-value"><?= !empty($user['verified_at']) ? date('F d, Y', strtotime($user['verified_at'])) : (!empty($user['created_at']) && $isTenantVerified ? date('F d, Y', strtotime($user['created_at'])) : 'Pending Verification') ?></span>
+                      <span class="tararent-field-value" id="settingsLastVerifiedDate"><?= htmlspecialchars($resolvedLastVerifDate) ?></span>
                     </div>
                   </div>
                 </div>
@@ -3805,17 +4115,31 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
               <form id="changePasswordForm">
                 <div class="tararent-settings-form-group">
                   <label class="tararent-settings-form-label" for="profCurrentPass">Current Password<span class="req">*</span></label>
-                  <input type="password" id="profCurrentPass" class="tararent-settings-input" placeholder="" required autocomplete="current-password">
+                  <div class="rc-pwd-input-wrap" style="position: relative; width: 100%; max-width: 540px; display: flex; align-items: center;">
+                    <input type="password" id="profCurrentPass" class="tararent-settings-input" style="width: 100%; padding-right: 42px; box-sizing: border-box;" placeholder="" required autocomplete="current-password">
+                    <button type="button" class="rc-pwd-toggle-btn" onclick="window.togglePwdFieldVisibility('profCurrentPass', this, event)" aria-label="Show or hide current password" aria-pressed="false" title="Show Password"><i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i></button>
+                  </div>
                 </div>
 
                 <div class="tararent-settings-form-group">
                   <label class="tararent-settings-form-label" for="profNewPass">New Password<span class="req">*</span></label>
-                  <input type="password" id="profNewPass" class="tararent-settings-input" placeholder="" minlength="6" required autocomplete="new-password">
+                  <div class="rc-pwd-input-wrap" style="position: relative; width: 100%; max-width: 540px; display: flex; align-items: center;">
+                    <input type="password" id="profNewPass" class="tararent-settings-input" style="width: 100%; padding-right: 42px; box-sizing: border-box;" placeholder="" minlength="8" required autocomplete="new-password">
+                    <button type="button" class="rc-pwd-toggle-btn" onclick="window.togglePwdFieldVisibility('profNewPass', this, event)" aria-label="Show or hide new password" aria-pressed="false" title="Show Password"><i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i></button>
+                  </div>
+                  <div id="profPwdRules" class="rc-pwd-rules" style="max-width: 540px;">
+                    <div class="rc-pwd-rule-item" data-rule="length"><span class="rc-pwd-rule-dot">•</span><span>At least 8 characters</span></div>
+                    <div class="rc-pwd-rule-item" data-rule="number"><span class="rc-pwd-rule-dot">•</span><span>At least 1 number</span></div>
+                    <div class="rc-pwd-rule-item" data-rule="match"><span class="rc-pwd-rule-dot">•</span><span>Passwords match</span></div>
+                  </div>
                 </div>
 
                 <div class="tararent-settings-form-group">
                   <label class="tararent-settings-form-label" for="profConfirmPass">Confirm Password<span class="req">*</span></label>
-                  <input type="password" id="profConfirmPass" class="tararent-settings-input" placeholder="" minlength="6" required autocomplete="new-password">
+                  <div class="rc-pwd-input-wrap" style="position: relative; width: 100%; max-width: 540px; display: flex; align-items: center;">
+                    <input type="password" id="profConfirmPass" class="tararent-settings-input" style="width: 100%; padding-right: 42px; box-sizing: border-box;" placeholder="" minlength="8" required autocomplete="new-password">
+                    <button type="button" class="rc-pwd-toggle-btn" onclick="window.togglePwdFieldVisibility('profConfirmPass', this, event)" aria-label="Show or hide confirm password" aria-pressed="false" title="Show Password"><i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i></button>
+                  </div>
                 </div>
 
                 <div style="text-align: right; max-width: 540px; margin-top: 24px;">
@@ -3840,8 +4164,8 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
        MODAL: VIEW TENANT IDENTIFICATION DOCUMENT (PHOTO & DETAILS)
        Centered fixed dialog with dark blur backdrop and escape/backdrop controls
        ===================================================================== -->
-  <div class="modal-backdrop" id="modalTenantProfileId" style="display: none; pointer-events: none; position: fixed; inset: 0; width: 100vw; height: 100vh; background: rgba(20, 14, 8, 0.68); z-index: 10030; align-items: center; justify-content: center; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); padding: 16px; box-sizing: border-box;" onclick="if(event.target === this) closeTenantIdModal()">
-    <div class="clay-modal" style="max-width: 520px; width: 94%; max-height: 90vh; overflow-y: auto; background: #FCFBF9; border: 2px solid #B89B72; border-radius: 24px; padding: 24px 26px; box-shadow: 0 20px 48px rgba(43, 33, 22, 0.28); margin: auto; position: relative;" onclick="event.stopPropagation()">
+  <div class="modal-backdrop" id="modalTenantProfileId" style="display: none; pointer-events: none; position: fixed; inset: 0; width: 100vw; height: 100vh; background: rgba(20, 14, 8, 0.72); z-index: 10050; align-items: center; justify-content: center; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); padding: 16px; box-sizing: border-box;" onclick="if(event.target === this) closeTenantIdModal()">
+    <div class="clay-modal" style="max-width: 560px; width: 94%; max-height: 90vh; overflow-y: auto; background: #FCFBF9; border: 2px solid #B89B72; border-radius: 24px; padding: 24px 26px; box-shadow: 0 20px 48px rgba(43, 33, 22, 0.28); margin: auto; position: relative;" onclick="event.stopPropagation()">
       
       <!-- Modal Header -->
       <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px dashed rgba(140, 109, 67, 0.35);">
@@ -3850,7 +4174,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
             <i data-lucide="shield-check" class="w-5 h-5 text-[#8C6D43]"></i> Valid Identification Document
           </h2>
           <p style="font-size: 11.5px; font-weight: 600; color: #7A6245; margin: 0;">
-            Government-issued identification on file for this account
+            Last valid identification photo(s) submitted on this account
           </p>
         </div>
         <button type="button" class="modal-close-btn" onclick="closeTenantIdModal()" title="Close" aria-label="Close" style="background: rgba(74, 55, 40, 0.1); border: none; border-radius: 50%; width: 34px; height: 34px; min-width: 34px; min-height: 34px; display: inline-flex; align-items: center; justify-content: center; color: #4A3728; cursor: pointer; transition: background 0.15s;">
@@ -3860,57 +4184,76 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
 
       <!-- Modal Body -->
       <?php 
-        $tenantIdPhotoPath = '';
-        if (!empty($user['id_photo_filename'])) {
-            $rawIdFile = (string)$user['id_photo_filename'];
-            if (str_starts_with($rawIdFile, 'http://') || str_starts_with($rawIdFile, 'https://')) {
-                $tenantIdPhotoPath = $rawIdFile;
-            } elseif (file_exists(__DIR__ . '/uploads/id_verifications/' . $rawIdFile)) {
-                $tenantIdPhotoPath = 'uploads/id_verifications/' . htmlspecialchars($rawIdFile);
-            } elseif (file_exists(__DIR__ . '/' . $rawIdFile)) {
-                $tenantIdPhotoPath = htmlspecialchars($rawIdFile);
-            }
-        }
+        $rawFrontIdRef = !empty($user['id_photo_filename'])
+          ? (string)$user['id_photo_filename']
+          : (!empty($user['pending_id_path']) ? (string)$user['pending_id_path'] : '');
+        $rawBackIdRef = !empty($user['id_photo_back_filename'])
+          ? (string)$user['id_photo_back_filename']
+          : (!empty($user['pending_id_back_path']) ? (string)$user['pending_id_back_path'] : '');
+        $tenantIdPhotoPath = TenantService::resolveIdDocumentUrl($rawFrontIdRef);
+        $tenantIdBackPath = TenantService::resolveIdDocumentUrl($rawBackIdRef);
+        $modalIdTypeLabel = trim((string)($user['id_type'] ?? ($user['pending_id_type'] ?? '')));
+        if ($modalIdTypeLabel === '') $modalIdTypeLabel = 'Government ID';
+        $hasAnyIdPhoto = ($tenantIdPhotoPath !== '' || $tenantIdBackPath !== '');
       ?>
 
-      <?php if (!empty($tenantIdPhotoPath)): ?>
-        <div style="background: #F5EFE6; border: 1.5px solid #D1C2A5; border-radius: 18px; padding: 16px; text-align: center; margin-bottom: 16px; box-shadow: inset 0 2px 6px rgba(43, 33, 22, 0.05);">
-          <div style="max-height: 380px; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 12px; background: rgba(0,0,0,0.03);">
-            <img id="tenantIdModalPreviewImg" src="<?= $tenantIdPhotoPath ?>" alt="Tenant ID Photo" style="max-width: 100%; max-height: 380px; width: auto; height: auto; object-fit: contain; border-radius: 12px; box-shadow: 0 4px 14px rgba(43, 33, 22, 0.15); display: block; margin: 0 auto; border: 1px solid rgba(140, 109, 67, 0.25);">
+      <div id="tenantIdModalPreviewSection" style="display: <?= $hasAnyIdPhoto ? 'block' : 'none' ?>; background: #F5EFE6; border: 1.5px solid #D1C2A5; border-radius: 18px; padding: 16px; text-align: center; margin-bottom: 16px; box-shadow: inset 0 2px 6px rgba(43, 33, 22, 0.05);">
+        <div id="tenantIdModalFrontWrap" style="display: <?= $tenantIdPhotoPath !== '' ? 'block' : 'none' ?>;">
+          <div style="font-size: 11px; font-weight: 800; color: #6D4D22; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px; display: <?= ($tenantIdPhotoPath !== '' && $tenantIdBackPath !== '') ? 'block' : 'none' ?>;" id="tenantIdModalFrontCaption">
+            Front Side
           </div>
-          <div style="margin-top: 14px; display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;">
-            <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 800; color: #56380E; background: rgba(140, 109, 67, 0.14); padding: 4px 12px; border-radius: 9999px; border: 1px solid rgba(140, 109, 67, 0.25);">
-              <i data-lucide="id-card" class="w-3.5 h-3.5 text-[#8C6D43]"></i>
-              ID Type: <?= htmlspecialchars($user['id_type'] ?? 'Government ID') ?>
-            </span>
-            <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 800; <?= $isTenantVerified ? 'color: #166534; background: #DCFCE7; border: 1px solid #86EFAC;' : 'color: #991B1B; background: #FEE2E2; border: 1px solid #FCA5A5;' ?> padding: 4px 12px; border-radius: 9999px;">
-              <i data-lucide="<?= $isTenantVerified ? 'check-circle' : 'alert-circle' ?>" class="w-3.5 h-3.5"></i>
-              <?= strtoupper(htmlspecialchars($user['verification_status'] ?? 'Unverified')) ?>
-            </span>
+          <div style="display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 10px; background: rgba(0,0,0,0.03);">
+            <img id="tenantIdModalPreviewImg"
+                 src="<?= htmlspecialchars($tenantIdPhotoPath, ENT_QUOTES, 'UTF-8') ?>"
+                 alt="Tenant Valid ID Front Photo"
+                 style="width: 100%; max-height: 60vh; object-fit: contain; border-radius: 10px; box-shadow: 0 4px 14px rgba(43, 33, 22, 0.15); display: block; margin: 0 auto; border: 1px solid rgba(140, 109, 67, 0.25);"
+                 onerror="handleTenantIdImageError('front')">
           </div>
         </div>
-      <?php else: ?>
-        <div style="text-align: center; padding: 32px 20px; background: #F7EFE1; border: 1.5px dashed #C4A47C; border-radius: 18px; margin-bottom: 16px;">
-          <div style="width: 54px; height: 54px; margin: 0 auto 12px; border-radius: 50%; background: rgba(140, 109, 67, 0.12); display: flex; align-items: center; justify-content: center; color: #8C6D43;">
-            <i data-lucide="file-question" class="w-7 h-7"></i>
+
+        <div id="tenantIdModalBackWrap" style="display: <?= $tenantIdBackPath !== '' ? 'block' : 'none' ?>; margin-top: <?= $tenantIdPhotoPath !== '' ? '14px' : '0' ?>;">
+          <div style="font-size: 11px; font-weight: 800; color: #6D4D22; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px;">
+            Back Side
           </div>
-          <div style="font-size: 16px; font-weight: 900; color: #3E2723; margin-bottom: 6px;">No ID Document Uploaded Yet</div>
-          <p style="font-size: 12.5px; color: #6D4D22; margin: 0 auto 18px; max-width: 320px; font-weight: 600; line-height: 1.5;">
-            You have not submitted a valid government identification document. Complete verification to unlock all account features.
-          </p>
-          <button type="button" onclick="closeTenantIdModal(); openVerifyAccountModal(true);" class="tararent-btn-verify-account" style="display: inline-flex; align-items: center; gap: 6px; padding: 9px 22px; font-size: 12px; font-weight: 800; cursor: pointer;">
-            <i data-lucide="shield-check" class="w-4 h-4"></i> Complete Verification Now
-          </button>
+          <div style="display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 10px; background: rgba(0,0,0,0.03);">
+            <img id="tenantIdModalBackImg"
+                 src="<?= htmlspecialchars($tenantIdBackPath, ENT_QUOTES, 'UTF-8') ?>"
+                 alt="Tenant Valid ID Back Photo"
+                 style="width: 100%; max-height: 60vh; object-fit: contain; border-radius: 10px; box-shadow: 0 4px 14px rgba(43, 33, 22, 0.15); display: block; margin: 0 auto; border: 1px solid rgba(140, 109, 67, 0.25);"
+                 onerror="handleTenantIdImageError('back')">
+          </div>
         </div>
-      <?php endif; ?>
+
+        <div style="margin-top: 14px; display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;">
+          <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 800; color: #56380E; background: rgba(140, 109, 67, 0.14); padding: 4px 12px; border-radius: 9999px; border: 1px solid rgba(140, 109, 67, 0.25);">
+            <i data-lucide="id-card" class="w-3.5 h-3.5 text-[#8C6D43]"></i>
+            ID Type: <span id="tenantIdModalTypeBadge"><?= htmlspecialchars($modalIdTypeLabel) ?></span>
+          </span>
+          <span id="tenantIdModalStatusBadge" style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 800; <?= $isTenantVerified ? 'color: #166534; background: #DCFCE7; border: 1px solid #86EFAC;' : 'color: #991B1B; background: #FEE2E2; border: 1px solid #FCA5A5;' ?> padding: 4px 12px; border-radius: 9999px;">
+            <i data-lucide="<?= $isTenantVerified ? 'check-circle' : 'alert-circle' ?>" class="w-3.5 h-3.5"></i>
+            <span><?= strtoupper(htmlspecialchars((string)($user['verification_status'] ?? 'Unverified'))) ?></span>
+          </span>
+        </div>
+      </div>
+
+      <div id="tenantIdModalEmptyState" style="display: <?= $hasAnyIdPhoto ? 'none' : 'block' ?>; text-align: center; padding: 32px 20px; background: #F7EFE1; border: 1.5px dashed #C4A47C; border-radius: 18px; margin-bottom: 16px;">
+        <div style="width: 54px; height: 54px; margin: 0 auto 12px; border-radius: 50%; background: rgba(140, 109, 67, 0.12); display: flex; align-items: center; justify-content: center; color: #8C6D43;">
+          <i data-lucide="file-question" class="w-7 h-7"></i>
+        </div>
+        <div style="font-size: 16px; font-weight: 900; color: #3E2723; margin-bottom: 6px;">No valid ID photo uploaded yet.</div>
+        <p style="font-size: 12.5px; color: #6D4D22; margin: 0 auto 18px; max-width: 320px; font-weight: 600; line-height: 1.5;">
+          Submit a clear photo of your valid government identification document to view it here and complete account verification.
+        </p>
+        <button type="button" onclick="closeTenantIdModal(); openVerifyAccountModal(true);" class="tararent-btn-verify-account" style="display: inline-flex; align-items: center; gap: 6px; padding: 9px 22px; font-size: 12px; font-weight: 800; cursor: pointer;">
+          <i data-lucide="shield-check" class="w-4 h-4"></i> Complete Verification Now
+        </button>
+      </div>
 
       <!-- Modal Footer -->
       <div style="display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px dashed rgba(140, 109, 67, 0.3);">
-        <?php if (!empty($tenantIdPhotoPath)): ?>
-          <button type="button" onclick="closeTenantIdModal(); openVerifyAccountModal(true);" style="display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px; border-radius: 12px; font-weight: 800; font-size: 12px; background: #F5F0E6; color: #56380E; border: 1.5px solid #8C6D43; cursor: pointer; transition: all 0.15s ease;">
-            <i data-lucide="upload" class="w-3.5 h-3.5 text-[#8C6D43]"></i> Update ID
-          </button>
-        <?php endif; ?>
+        <button type="button" id="tenantIdModalUpdateBtn" onclick="closeTenantIdModal(); openVerifyAccountModal(true);" style="display: <?= $hasAnyIdPhoto ? 'inline-flex' : 'none' ?>; align-items: center; gap: 6px; padding: 9px 16px; border-radius: 12px; font-weight: 800; font-size: 12px; background: #F5F0E6; color: #56380E; border: 1.5px solid #8C6D43; cursor: pointer; transition: all 0.15s ease;">
+          <i data-lucide="upload" class="w-3.5 h-3.5 text-[#8C6D43]"></i> Update ID
+        </button>
         <button type="button" onclick="closeTenantIdModal()" style="display: inline-flex; align-items: center; gap: 6px; padding: 9px 22px; border-radius: 12px; font-weight: 900; font-size: 12px; background: #4A3728; color: #FFFFFF; border: 1.5px solid #382618; cursor: pointer; transition: all 0.15s ease; box-shadow: 0 3px 10px rgba(56, 38, 24, 0.22);">
           Close
         </button>
@@ -4824,6 +5167,75 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
     </div>
   </div>
 
+  <!-- MANDATORY NON-DISMISSIBLE FIRST-LOGIN PASSWORD MODAL -->
+  <div id="firstLoginPasswordModal"
+       class="<?= $mustChangePassword ? 'is-open' : '' ?>"
+       role="dialog"
+       aria-modal="true"
+       aria-labelledby="firstLoginModalTitle"
+       data-non-dismissible="1">
+    <div class="rc-first-login-card" onclick="event.stopPropagation()">
+      <div style="text-align: center; margin-bottom: 18px;">
+        <div style="width: 56px; height: 56px; margin: 0 auto 12px; border-radius: 50%; background: linear-gradient(135deg, #8C6D43 0%, #56380E 100%); color: #FFFDF8; display: flex; align-items: center; justify-content: center; box-shadow: 0 8px 20px rgba(86, 56, 14, 0.28);">
+          <i data-lucide="key-round" class="w-6 h-6" aria-hidden="true"></i>
+        </div>
+        <h2 id="firstLoginModalTitle" style="font-size: 21px; font-weight: 900; color: #3E2723; margin: 0 0 8px 0;">
+          Create Your New Password
+        </h2>
+        <p style="font-size: 13px; color: #5D4B38; margin: 0; line-height: 1.5; font-weight: 600;">
+          Welcome to TaraRent! For your security, please set a new password before continuing to your account.
+        </p>
+      </div>
+
+      <div id="firstLoginPwdError" style="display: none; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 12px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 12.5px; font-weight: 700; margin-bottom: 14px;">
+        <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0" style="margin-top: 1px;" aria-hidden="true"></i>
+        <span id="firstLoginPwdErrorText"></span>
+      </div>
+
+      <form id="firstLoginPasswordForm" novalidate>
+        <div style="margin-bottom: 14px;">
+          <label for="firstLoginNewPass" style="display: block; font-size: 12.5px; font-weight: 800; color: #4A3728; margin-bottom: 6px;">
+            New Password <span style="color: #b91c1c;">*</span>
+          </label>
+          <div class="rc-pwd-input-wrap" style="position: relative; width: 100%; display: flex; align-items: center;">
+            <input type="password" id="firstLoginNewPass" name="new_password" class="tararent-settings-input" style="width: 100%; padding-right: 42px; box-sizing: border-box;" placeholder="Enter new password" minlength="8" required autocomplete="new-password">
+            <button type="button" class="rc-pwd-toggle-btn" onclick="window.togglePwdFieldVisibility('firstLoginNewPass', this, event)" aria-label="Show or hide new password" aria-pressed="false" title="Show Password">
+              <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div id="firstLoginPwdRules" class="rc-pwd-rules">
+            <div class="rc-pwd-rule-item" data-rule="length"><span class="rc-pwd-rule-dot">•</span><span>At least 8 characters</span></div>
+            <div class="rc-pwd-rule-item" data-rule="number"><span class="rc-pwd-rule-dot">•</span><span>At least 1 number</span></div>
+            <div class="rc-pwd-rule-item" data-rule="match"><span class="rc-pwd-rule-dot">•</span><span>Passwords match</span></div>
+          </div>
+        </div>
+
+        <div style="margin-bottom: 20px;">
+          <label for="firstLoginConfirmPass" style="display: block; font-size: 12.5px; font-weight: 800; color: #4A3728; margin-bottom: 6px;">
+            Confirm New Password <span style="color: #b91c1c;">*</span>
+          </label>
+          <div class="rc-pwd-input-wrap" style="position: relative; width: 100%; display: flex; align-items: center;">
+            <input type="password" id="firstLoginConfirmPass" name="confirm_password" class="tararent-settings-input" style="width: 100%; padding-right: 42px; box-sizing: border-box;" placeholder="Re-enter new password" minlength="8" required autocomplete="new-password">
+            <button type="button" class="rc-pwd-toggle-btn" onclick="window.togglePwdFieldVisibility('firstLoginConfirmPass', this, event)" aria-label="Show or hide confirm password" aria-pressed="false" title="Show Password">
+              <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+
+        <button type="submit" id="btnFirstLoginSavePwd" class="tararent-pill-submit-btn" style="width: 100%; background: linear-gradient(135deg, #6b4423 0%, #4A3728 100%); color: #ffffff; font-weight: 800; font-size: 14px; padding: 13px 20px; border-radius: 12px; border: 1px solid #382618; cursor: pointer; box-shadow: 0 6px 16px rgba(74, 55, 40, 0.28);">
+          Save New Password
+        </button>
+
+        <div style="text-align: center; margin-top: 14px;">
+          <a href="logout.php" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; color: #7A6245; text-decoration: none;">
+            <i data-lucide="log-out" class="w-4 h-4" aria-hidden="true"></i>
+            <span>Log Out</span>
+          </a>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Clay Toast Notification -->
   <div class="clay-toast" id="clayToast">
     <span class="toast-icon" id="toastIcon" style="display: inline-flex; align-items: center;"><i data-lucide="check-circle-2" class="w-4 h-4" aria-hidden="true"></i></span>
@@ -4889,6 +5301,175 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
     window.TENANT_STATUS_MODE = <?= json_encode($tenantStatus['mode'] ?? 'active_verified') ?>;
     window.TENANT_VERIFICATION_STATUS = <?= json_encode(strtolower((string)($user['verification_status'] ?? 'unverified'))) ?>;
     window.IS_MOVED_OUT_UNPAID = <?= $isMovedOutTenant ? 'true' : 'false' ?>;
+    window.MUST_CHANGE_PASSWORD = <?= $mustChangePassword ? 'true' : 'false' ?>;
+
+    function validatePasswordRulesClient(newPwd, confirmPwd) {
+      if (!newPwd || newPwd.length < 8) {
+        return 'Password must be at least 8 characters long.';
+      }
+      if (!/[0-9]/.test(newPwd)) {
+        return 'Password must contain at least 1 number.';
+      }
+      if (newPwd !== confirmPwd) {
+        return 'Passwords do not match.';
+      }
+      return '';
+    }
+
+    function updatePasswordRuleChecklist(newInputId, confirmInputId, rulesContainerId) {
+      const newVal = (document.getElementById(newInputId)?.value || '');
+      const confirmVal = (document.getElementById(confirmInputId)?.value || '');
+      const container = document.getElementById(rulesContainerId);
+      if (!container) return;
+
+      const checks = {
+        length: newVal.length >= 8,
+        number: /[0-9]/.test(newVal),
+        match: newVal.length > 0 && newVal === confirmVal
+      };
+
+      Object.keys(checks).forEach((rule) => {
+        const item = container.querySelector(`[data-rule="${rule}"]`);
+        if (!item) return;
+        const met = checks[rule];
+        item.classList.toggle('is-met', met);
+        const dot = item.querySelector('.rc-pwd-rule-dot');
+        if (dot) dot.textContent = met ? '✓' : '•';
+      });
+    }
+
+    function togglePwdFieldVisibility(inputId, btn, evt) {
+      if (evt) {
+        if (typeof evt.preventDefault === 'function') evt.preventDefault();
+        if (typeof evt.stopPropagation === 'function') evt.stopPropagation();
+      }
+      const input = document.getElementById(inputId);
+      if (!input) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      const targetBtn = btn || document.activeElement;
+      if (targetBtn) {
+        targetBtn.setAttribute('aria-pressed', show ? 'true' : 'false');
+        targetBtn.setAttribute('title', show ? 'Hide Password' : 'Show Password');
+        targetBtn.innerHTML = `<i data-lucide="${show ? 'eye-off' : 'eye'}" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>`;
+        if (window.lucide && typeof window.lucide.createIcons === 'function') {
+          window.lucide.createIcons();
+        } else if (typeof window.refreshLucideIcons === 'function') {
+          window.refreshLucideIcons();
+        }
+      }
+    }
+    window.togglePwdFieldVisibility = togglePwdFieldVisibility;
+
+    function applyFirstLoginPortalLock(locked) {
+      const sidebar = document.getElementById('appSidebar');
+      const mainContent = document.querySelector('main.main-content');
+      [sidebar, mainContent].forEach((el) => {
+        if (!el) return;
+        if (locked) {
+          el.setAttribute('inert', '');
+          el.setAttribute('aria-hidden', 'true');
+        } else {
+          el.removeAttribute('inert');
+          el.removeAttribute('aria-hidden');
+        }
+      });
+      document.body.style.overflow = locked ? 'hidden' : '';
+    }
+
+    document.addEventListener('keydown', function(e) {
+      if (window.MUST_CHANGE_PASSWORD && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }, true);
+
+    (function initFirstLoginPasswordGate() {
+      const modal = document.getElementById('firstLoginPasswordModal');
+      const form = document.getElementById('firstLoginPasswordForm');
+      const newInput = document.getElementById('firstLoginNewPass');
+      const confirmInput = document.getElementById('firstLoginConfirmPass');
+      const errorBox = document.getElementById('firstLoginPwdError');
+      const errorText = document.getElementById('firstLoginPwdErrorText');
+      const submitBtn = document.getElementById('btnFirstLoginSavePwd');
+
+      const refreshRules = () => updatePasswordRuleChecklist('firstLoginNewPass', 'firstLoginConfirmPass', 'firstLoginPwdRules');
+      if (newInput) newInput.addEventListener('input', refreshRules);
+      if (confirmInput) confirmInput.addEventListener('input', refreshRules);
+
+      if (window.MUST_CHANGE_PASSWORD && modal) {
+        modal.classList.add('is-open');
+        applyFirstLoginPortalLock(true);
+        setTimeout(() => {
+          if (newInput) newInput.focus();
+        }, 80);
+      }
+
+      if (form) {
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          if (errorBox) errorBox.style.display = 'none';
+
+          const newPwd = newInput ? newInput.value : '';
+          const confirmPwd = confirmInput ? confirmInput.value : '';
+          const errMsg = validatePasswordRulesClient(newPwd, confirmPwd);
+          if (errMsg) {
+            if (errorText) errorText.textContent = errMsg;
+            if (errorBox) errorBox.style.display = 'flex';
+            showToast(errMsg, 'error');
+            return;
+          }
+
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Saving Password...';
+          }
+
+          try {
+            const res = await fetch('api/profile_api.php', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'complete_first_login_password',
+                new_password: newPwd,
+                confirm_password: confirmPwd
+              })
+            });
+            const data = await res.json();
+            if (res.ok && data.status === 'success') {
+              window.MUST_CHANGE_PASSWORD = false;
+              applyFirstLoginPortalLock(false);
+              showToast(data.message || 'Password updated! Welcome to TaraRent.', 'success');
+              if (modal) {
+                modal.classList.add('is-closing');
+                setTimeout(() => {
+                  modal.classList.remove('is-open', 'is-closing');
+                  modal.style.display = 'none';
+                }, 250);
+              }
+              if (typeof window.loadNotifications === 'function') {
+                window.loadNotifications(true);
+              }
+            } else {
+              const serverMsg = (data && data.message) ? data.message : 'Unable to save new password.';
+              if (errorText) errorText.textContent = serverMsg;
+              if (errorBox) errorBox.style.display = 'flex';
+              showToast(serverMsg, 'error');
+            }
+          } catch (err) {
+            const netMsg = 'Network error saving password. Please try again.';
+            if (errorText) errorText.textContent = netMsg;
+            if (errorBox) errorBox.style.display = 'flex';
+            showToast(netMsg, 'error');
+          } finally {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Save New Password';
+            }
+          }
+        });
+      }
+    })();
 
     // Global Modal Controller: Open & Close Modal with Hidden State
     function openModal(modalId) {
@@ -4911,6 +5492,9 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
     function closeModal(modalId) {
       const modal = typeof modalId === 'string' ? document.getElementById(modalId) : modalId;
       if (!modal) return;
+      if (modal.id === 'firstLoginPasswordModal' || modal.dataset.nonDismissible === '1' || window.MUST_CHANGE_PASSWORD) {
+        return;
+      }
       modal.classList.add('hidden');
       modal.classList.remove('open', 'active');
       modal.style.display = 'none';
@@ -5497,7 +6081,91 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
       }
     });
 
+    window.tenantIdState = {
+      idType: <?= json_encode($modalIdTypeLabel, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
+      frontUrl: <?= json_encode($tenantIdPhotoPath, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
+      backUrl: <?= json_encode($tenantIdBackPath, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
+      verificationStatus: <?= json_encode((string)($user['verification_status'] ?? 'unverified'), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>
+    };
+
+    function refreshTenantIdModalDom() {
+      const previewSec = document.getElementById('tenantIdModalPreviewSection');
+      const frontWrap = document.getElementById('tenantIdModalFrontWrap');
+      const frontCaption = document.getElementById('tenantIdModalFrontCaption');
+      const frontImg = document.getElementById('tenantIdModalPreviewImg');
+      const backWrap = document.getElementById('tenantIdModalBackWrap');
+      const backImg = document.getElementById('tenantIdModalBackImg');
+      const emptySec = document.getElementById('tenantIdModalEmptyState');
+      const updateBtn = document.getElementById('tenantIdModalUpdateBtn');
+      const typeBadge = document.getElementById('tenantIdModalTypeBadge');
+      const statusBadge = document.getElementById('tenantIdModalStatusBadge');
+
+      const frontUrl = String((window.tenantIdState && window.tenantIdState.frontUrl) || '').trim();
+      const backUrl = String((window.tenantIdState && window.tenantIdState.backUrl) || '').trim();
+      const hasAny = Boolean(frontUrl || backUrl);
+
+      if (frontImg && frontUrl && frontImg.getAttribute('src') !== frontUrl) {
+        frontImg.setAttribute('src', frontUrl);
+      }
+      if (backImg && backUrl && backImg.getAttribute('src') !== backUrl) {
+        backImg.setAttribute('src', backUrl);
+      }
+
+      if (frontWrap) frontWrap.style.display = frontUrl ? 'block' : 'none';
+      if (frontCaption) frontCaption.style.display = (frontUrl && backUrl) ? 'block' : 'none';
+      if (backWrap) {
+        backWrap.style.display = backUrl ? 'block' : 'none';
+        backWrap.style.marginTop = frontUrl ? '14px' : '0';
+      }
+      if (previewSec) previewSec.style.display = hasAny ? 'block' : 'none';
+      if (emptySec) emptySec.style.display = hasAny ? 'none' : 'block';
+      if (updateBtn) updateBtn.style.display = hasAny ? 'inline-flex' : 'none';
+      if (typeBadge && window.tenantIdState && window.tenantIdState.idType) {
+        typeBadge.textContent = window.tenantIdState.idType;
+      }
+      if (statusBadge && window.tenantIdState && window.tenantIdState.verificationStatus) {
+        const isVerif = String(window.tenantIdState.verificationStatus).toLowerCase() === 'verified';
+        statusBadge.style.color = isVerif ? '#166534' : '#991B1B';
+        statusBadge.style.background = isVerif ? '#DCFCE7' : '#FEE2E2';
+        statusBadge.style.borderColor = isVerif ? '#86EFAC' : '#FCA5A5';
+        const span = statusBadge.querySelector('span');
+        if (span) span.textContent = String(window.tenantIdState.verificationStatus).toUpperCase();
+      }
+    }
+
+    function handleTenantIdImageError(side) {
+      if (!window.tenantIdState) return;
+      if (side === 'front') window.tenantIdState.frontUrl = '';
+      if (side === 'back') window.tenantIdState.backUrl = '';
+      refreshTenantIdModalDom();
+    }
+
+    window.syncTenantIdModalState = function(payload) {
+      if (!payload) return;
+      if (!window.tenantIdState) window.tenantIdState = {};
+      if (payload.idType) window.tenantIdState.idType = String(payload.idType);
+      if (typeof payload.frontUrl === 'string' && payload.frontUrl.trim() !== '') {
+        window.tenantIdState.frontUrl = payload.frontUrl.trim();
+      }
+      if (typeof payload.backUrl === 'string') {
+        window.tenantIdState.backUrl = payload.backUrl.trim();
+      }
+      if (payload.verificationStatus) {
+        window.tenantIdState.verificationStatus = String(payload.verificationStatus);
+      }
+      const idTypeField = document.getElementById('settingsSubmittedIdType');
+      if (idTypeField && window.tenantIdState.idType) {
+        idTypeField.textContent = window.tenantIdState.idType;
+      }
+      const verifDateField = document.getElementById('settingsLastVerifiedDate');
+      if (verifDateField && payload.verifiedAt) {
+        verifDateField.textContent = payload.verifiedAt;
+      }
+      refreshTenantIdModalDom();
+    };
+
     function openTenantIdModal() {
+      refreshTenantIdModalDom();
       const m = document.getElementById('modalTenantProfileId');
       if (m) {
         m.classList.remove('hidden');
@@ -5527,6 +6195,15 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
         closeModal('modalTenantProfileId');
       }
     }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        const m = document.getElementById('modalTenantProfileId');
+        if (m && m.style.display !== 'none' && !m.classList.contains('hidden')) {
+          closeTenantIdModal();
+        }
+      }
+    });
 
     // =========================================================================
     // PROFILE PICTURE ADJUSTMENT & CIRCULAR CROPPING ENGINE (TENANT)
@@ -6366,6 +7043,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
     let preprocessedIdBlob = null;
     let preprocessedIdDataUrl = '';
     let heldOcrRawText = '';
+    let heldOcrPromise = null;
     let webcamStream = null;
     let capturedFaceBlob = null;
     let capturedFaceDataUrl = '';
@@ -6416,40 +7094,114 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
             }
           }
 
-          canvas.width = width;
-          canvas.height = height;
+          // Upscale smaller IDs (e.g. Digital PhilSys / mobile crops) so thin dark text & QR stay sharp
+          const minOcrDim = 1800;
+          const maxOcrDim = 2200;
+          let ocrScale = 1;
+          const maxSide = Math.max(width, height);
+          if (maxSide > 0 && maxSide < minOcrDim) {
+            ocrScale = Math.min(4, minOcrDim / maxSide);
+          }
+          if (Math.round(maxSide * ocrScale) > maxOcrDim) {
+            ocrScale = maxOcrDim / maxSide;
+          }
+          const ocrW = Math.max(1, Math.round(width * ocrScale));
+          const ocrH = Math.max(1, Math.round(height * ocrScale));
+
+          canvas.width = ocrW;
+          canvas.height = ocrH;
           const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, width, height);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, 0, 0, ocrW, ocrH);
+
+          window.__idOcrArtifacts = { qrText: '', colorBlob: null, inkBlob: null, nameZoneInkBlob: null, wideInfoBlob: null };
 
           try {
-            const imgData = ctx.getImageData(0, 0, width, height);
-            const d = imgData.data;
-
-            // Pre-processing parameters:
-            // Convert to grayscale and apply gentle, continuous contrast enhancement.
-            // Avoid destructive static 1-bit thresholding (cVal >= 135) which destroys camera photos under varied ambient lighting.
-            // Preserving tonal gradients allows Tesseract's adaptive block binarizer (Leptonica) to properly segment characters.
-            const contrast = 30;
-            const factor = (259 * (contrast + 255)) / (255 * (259 - contrast));
-
-            for (let i = 0; i < d.length; i += 4) {
-              // 1. Grayscale luminance conversion: 0.299R + 0.587G + 0.114B
-              const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-              // 2. Contrast enhancement preserving gradient detail
-              const cVal = Math.min(255, Math.max(0, factor * (gray - 128) + 128));
-
-              d[i] = cVal;     // R
-              d[i + 1] = cVal; // G
-              d[i + 2] = cVal; // B
+            // 1. Decode any front-card PhilSys / Government ID QR code using crisp color pixels
+            if (typeof window.jsQR === 'function') {
+              try {
+                const fullImgData = ctx.getImageData(0, 0, ocrW, ocrH);
+                let qrRes = window.jsQR(fullImgData.data, ocrW, ocrH, { inversionAttempts: 'attemptBoth' });
+                if (!qrRes && ocrW >= 400 && ocrH >= 200) {
+                  const rx = Math.floor(ocrW * 0.45);
+                  const rw = ocrW - rx;
+                  const rightImgData = ctx.getImageData(rx, 0, rw, ocrH);
+                  qrRes = window.jsQR(rightImgData.data, rw, ocrH, { inversionAttempts: 'attemptBoth' });
+                }
+                if (qrRes && qrRes.data) {
+                  window.__idOcrArtifacts.qrText = window.formatDecodedIdQrText(qrRes.data);
+                }
+              } catch (qrErr) {
+                console.warn('ID QR decode notice:', qrErr);
+              }
             }
 
-            ctx.putImageData(imgData, 0, 0);
-
+            // 2. Preserve crisp color JPEG for upload & lossless color PNG for OCR pass
             preprocessedIdDataUrl = canvas.toDataURL('image/jpeg', 0.92);
-            canvas.toBlob(function(blob) {
-              preprocessedIdBlob = blob;
-              if (onComplete) onComplete(blob, preprocessedIdDataUrl);
-            }, 'image/jpeg', 0.92);
+            const uploadBlobPromise = window.awaitCanvasBlob(canvas, 'image/jpeg', 0.92);
+            const colorBlobPromise = window.awaitCanvasBlob(canvas, 'image/png', 1.0);
+
+            // 3. Build dark-ink isolation PNG (max(R,G,B) stretched) to strip rainbow guilloche & microprint noise
+            const inkCanvas = document.createElement('canvas');
+            inkCanvas.width = ocrW;
+            inkCanvas.height = ocrH;
+            const inkCtx = inkCanvas.getContext('2d');
+            inkCtx.drawImage(canvas, 0, 0);
+            const imgData = inkCtx.getImageData(0, 0, ocrW, ocrH);
+            const d = imgData.data;
+            for (let i = 0; i < d.length; i += 4) {
+              const mx = Math.max(d[i], d[i + 1], d[i + 2]);
+              let v = mx < 100 ? 0 : (mx > 135 ? 255 : Math.round((mx - 100) * (255 / 35)));
+              v = Math.max(0, Math.min(255, v));
+              d[i] = v;
+              d[i + 1] = v;
+              d[i + 2] = v;
+            }
+            inkCtx.putImageData(imgData, 0, 0);
+            const inkBlobPromise = window.awaitCanvasBlob(inkCanvas, 'image/png', 1.0);
+
+            // 4. Build zoomed center name-zone crop (isolates Last/Given/Middle block away from photo/QR/PCN clutter)
+            let nameZoneBlobPromise = Promise.resolve(null);
+            let wideInfoBlobPromise = Promise.resolve(null);
+            if (ocrW >= 300 && ocrH >= 180) {
+              const nzCanvas = document.createElement('canvas');
+              const nx = Math.round(ocrW * 0.255);
+              const ny = Math.round(ocrH * 0.24);
+              const nw = Math.max(100, Math.round(ocrW * 0.42));
+              const nh = Math.max(80, Math.round(ocrH * 0.34));
+              const nzScale = Math.min(2.5, 1400 / nw);
+              nzCanvas.width = Math.round(nw * nzScale);
+              nzCanvas.height = Math.round(nh * nzScale);
+              const nzCtx = nzCanvas.getContext('2d');
+              nzCtx.imageSmoothingEnabled = true;
+              nzCtx.imageSmoothingQuality = 'high';
+              nzCtx.drawImage(inkCanvas, nx, ny, nw, nh, 0, 0, nzCanvas.width, nzCanvas.height);
+              nameZoneBlobPromise = window.awaitCanvasBlob(nzCanvas, 'image/png', 1.0);
+
+              const wideCanvas = document.createElement('canvas');
+              const wx = Math.round(ocrW * 0.25);
+              const wy = Math.round(ocrH * 0.23);
+              const ww = Math.max(120, Math.round(ocrW * 0.68));
+              const wh = Math.max(100, Math.round(ocrH * 0.50));
+              wideCanvas.width = ww;
+              wideCanvas.height = wh;
+              const wideCtx = wideCanvas.getContext('2d');
+              wideCtx.imageSmoothingEnabled = true;
+              wideCtx.imageSmoothingQuality = 'high';
+              wideCtx.drawImage(canvas, wx, wy, ww, wh, 0, 0, ww, wh);
+              wideInfoBlobPromise = window.awaitCanvasBlob(wideCanvas, 'image/png', 1.0);
+            }
+
+            Promise.all([uploadBlobPromise, colorBlobPromise, inkBlobPromise, nameZoneBlobPromise, wideInfoBlobPromise]).then(function(blobs) {
+              const uploadBlob = blobs[0];
+              window.__idOcrArtifacts.colorBlob = blobs[1];
+              window.__idOcrArtifacts.inkBlob = blobs[2];
+              window.__idOcrArtifacts.nameZoneInkBlob = blobs[3];
+              window.__idOcrArtifacts.wideInfoBlob = blobs[4];
+              preprocessedIdBlob = uploadBlob;
+              if (onComplete) onComplete(uploadBlob, preprocessedIdDataUrl);
+            });
           } catch (err) {
             console.warn('Canvas pre-processing warning:', err);
             if (onComplete) onComplete(null, null);
@@ -6853,6 +7605,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
     window.hasStagedPendingId = false;
     window.idValidationState = {
       validated: false,
+      backendValid: false,
       docType: '',
       frontSig: '',
       backSig: ''
@@ -6879,6 +7632,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
       }
       window.idValidationState = {
         validated: false,
+        backendValid: false,
         docType: '',
         frontSig: '',
         backSig: ''
@@ -6894,6 +7648,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
         window.hasStagedPendingId &&
         window.idValidationState &&
         window.idValidationState.validated === true &&
+        window.idValidationState.backendValid === true &&
         docType &&
         frontSig &&
         backSig &&
@@ -6976,6 +7731,8 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
         preprocessedIdBlob = null;
         preprocessedIdDataUrl = '';
         heldOcrRawText = '';
+        heldOcrPromise = null;
+        window.__idOcrArtifacts = { qrText: '', colorBlob: null, inkBlob: null, nameZoneInkBlob: null, wideInfoBlob: null };
 
         const hiddenBase64 = document.getElementById('captured_front_id_base64');
         if (hiddenBase64) hiddenBase64.value = '';
@@ -8186,6 +8943,15 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
         closeVerifyAccountModal();
 
         if (res.ok && result.status === 'success') {
+          if (typeof window.syncTenantIdModalState === 'function') {
+            window.syncTenantIdModalState({
+              idType: result.id_type || idType || '',
+              frontUrl: result.id_photo_url || '',
+              backUrl: result.id_photo_back_url || '',
+              verificationStatus: result.verification_status || 'verified',
+              verifiedAt: result.verified_at || ''
+            });
+          }
           // Simple, clean success message visible for 6 seconds
           showVerificationAlert(true, 'Verification Successful');
           showToast('Verification Successful', 'success');
@@ -8241,18 +9007,24 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
         preprocessedIdBlob = null;
         preprocessedIdDataUrl = '';
         heldOcrRawText = '';
+        heldOcrPromise = null;
+        heldOcrPromise = null;
 
-        // Immediately pre-process front image in the background (Grayscale + Contrast + Binarization) for high-accuracy OCR
-        preprocessIdImageForOCR(file, function(blob, dataUrl) {
-          if (window.Tesseract && typeof Tesseract.recognize === 'function') {
-            Tesseract.recognize(blob || file, 'eng').then(res => {
-              if (res && res.data && res.data.text) {
-                heldOcrRawText = res.data.text;
-              }
-            }).catch(err => {
+        window.__idOcrArtifacts = { qrText: '', colorBlob: null, inkBlob: null, nameZoneInkBlob: null, wideInfoBlob: null };
+        // Immediately pre-process front image in the background (QR + dark-ink isolation + upscaled color)
+        heldOcrPromise = new Promise((resolve) => {
+          preprocessIdImageForOCR(file, async function(blob, dataUrl) {
+            let collected = '';
+            try {
+              collected = await window.runComprehensiveIdOcr(file, blob, 18000);
+            } catch (err) {
               console.warn('Background OCR notice:', err);
-            });
-          }
+            }
+            if (collected) {
+              heldOcrRawText = collected;
+            }
+            resolve(heldOcrRawText);
+          });
         });
       } else {
         selectedBackIdFile = file;
@@ -9032,7 +9804,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
             const origHtml = submitBtn ? submitBtn.innerHTML : 'Submit for Verification';
             if (submitBtn) {
               submitBtn.disabled = true;
-              submitBtn.innerHTML = '<span class="clay-spinner" style="width: 16px; height: 16px; border-width: 2px; vertical-align: middle; margin-right: 8px;"></span> Validating ID...';
+              submitBtn.innerHTML = '<span class="clay-spinner" style="width: 16px; height: 16px; border-width: 2px; vertical-align: middle; margin-right: 8px;"></span> Validating ID &amp; Account Info...';
             }
 
             // Helper to strip redundant backend "Verification Failed:" / "Verification Error:" prefixes
@@ -9088,22 +9860,47 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
             const preparedFrontFile = frontFile ? await optimizeUploadImageFile(frontFile) : null;
             const preparedBackFile = backFile ? await optimizeUploadImageFile(backFile) : null;
 
-            // Extract OCR text with Tesseract.js if not already held
+            // Extract OCR text with Tesseract.js (awaiting in-flight background OCR cleanly before proceeding)
             let ocrText = heldOcrRawText || '';
-            if (!ocrText && window.Tesseract && typeof Tesseract.recognize === 'function') {
+            if (!ocrText && heldOcrPromise) {
               try {
-                const targetImage = preprocessedIdBlob || preparedFrontFile || frontFile;
-                if (targetImage) {
-                  const ocrPromise = Tesseract.recognize(targetImage, 'eng');
-                  const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('OCR Timeout')), 4500));
-                  const ocrResult = await Promise.race([ocrPromise, timeoutPromise]);
-                  if (ocrResult && ocrResult.data && ocrResult.data.text) {
-                    ocrText = ocrResult.data.text;
-                    heldOcrRawText = ocrText;
-                  }
+                const bgText = await Promise.race([
+                  heldOcrPromise,
+                  new Promise((_, reject) => setTimeout(() => reject(new Error('Background OCR Timeout')), 25000))
+                ]);
+                if (bgText) {
+                  ocrText = String(bgText).trim();
+                  heldOcrRawText = ocrText;
+                }
+              } catch (bgErr) {
+                console.warn('Background OCR wait notice:', bgErr);
+              }
+            }
+            if (!window.idOcrHasUsefulFields(ocrText) && window.Tesseract && typeof Tesseract.recognize === 'function') {
+              try {
+                const multiPassText = await window.runComprehensiveIdOcr(frontFile || preparedFrontFile, preprocessedIdBlob, 18000);
+                if (multiPassText) {
+                  ocrText = [ocrText, multiPassText].filter(Boolean).join('\n');
+                  heldOcrRawText = ocrText;
                 }
               } catch (ocrErr) {
                 console.warn('Quick client OCR check notice:', ocrErr);
+              }
+              if (!window.idOcrHasUsefulFields(ocrText) && preparedBackFile) {
+                try {
+                  const backPromise = Tesseract.recognize(preparedBackFile, 'eng');
+                  const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('OCR Timeout')), 14000));
+                  const backRes = await Promise.race([backPromise, timeoutPromise]);
+                  if (backRes && backRes.data && backRes.data.text) {
+                    const backSnippet = backRes.data.text.trim();
+                    if (backSnippet) {
+                      ocrText = [ocrText, backSnippet].filter(Boolean).join('\n');
+                      heldOcrRawText = ocrText;
+                    }
+                  }
+                } catch (backErr) {
+                  console.warn('Back ID OCR check notice:', backErr);
+                }
               }
             }
 
@@ -9146,15 +9943,16 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                 console.warn('Non-JSON ID validation response:', rawRespText ? rawRespText.slice(0, 300) : '(empty)');
               }
 
-              if (res.ok && data && data.status === 'success') {
+              if (res.ok && data && data.status === 'success' && data.valid === true) {
                 window.hasStagedPendingId = true;
                 window.idValidationState = {
                   validated: true,
+                  backendValid: true,
                   docType: docType,
                   frontSig: getCurrentIdAttachmentSignature('front'),
                   backSig: getCurrentIdAttachmentSignature('back')
                 };
-                // Document type cross-check PASSED!
+                // Document type & personal info cross-check PASSED (`valid === true`)!
                 // Seamlessly transition directly to Step 2 (Live Face Scan)
                 if (submitBtn) {
                   submitBtn.disabled = false;
@@ -9168,10 +9966,12 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
                   ? formatVerificationErrMsg(data.message)
                   : (res.status === 413
                     ? 'The uploaded ID image is too large. Please use a clearer or smaller photo.'
-                    : 'Unable to validate document type. Please check your photo and try again.');
-                const isMismatch = data && data.code === 'ID_TYPE_MISMATCH';
-                const headingLabel = isMismatch || (data && data.message) ? 'Verification Failed:' : 'Verification Error:';
-                showToast(`${headingLabel} ${cleanErrMsg}`, 'error');
+                    : 'Unable to verify your ID against your registered account information. Please check your photo and upload a matching ID.');
+                const failCode = data && data.code ? String(data.code) : '';
+                const headingLabel = (failCode === 'ID_INFO_MISMATCH' || failCode === 'ID_TYPE_MISMATCH' || failCode === 'ID_UNREADABLE' || (data && data.message))
+                  ? 'Verification Failed:'
+                  : 'Verification Error:';
+                showToast(`${headingLabel} ${cleanErrMsg}`, 'error', 6000);
                 if (alertBox) {
                   alertBox.style.display = 'block';
                   alertBox.innerHTML = `<span style="display:flex;align-items:center;gap:8px;">${window.rcIcon('alert-triangle', 'w-4 h-4 text-red-600')}<span><strong>${headingLabel}</strong> ${escapeHtml(cleanErrMsg)}</span></span>`;
@@ -9206,6 +10006,12 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
       // 4. Change Password Form Submission
       try {
         const passForm = document.getElementById('changePasswordForm');
+        const profNewPassEl = document.getElementById('profNewPass');
+        const profConfirmPassEl = document.getElementById('profConfirmPass');
+        const refreshProfRules = () => updatePasswordRuleChecklist('profNewPass', 'profConfirmPass', 'profPwdRules');
+        if (profNewPassEl) profNewPassEl.addEventListener('input', refreshProfRules);
+        if (profConfirmPassEl) profConfirmPassEl.addEventListener('input', refreshProfRules);
+
         if (passForm) {
           passForm.addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -9216,13 +10022,9 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
             const newPassword = newPassEl ? newPassEl.value : '';
             const confirmPassword = confirmPassEl ? confirmPassEl.value : '';
 
-            if (newPassword !== confirmPassword) {
-              showToast('New passwords do not match.', 'error');
-              return;
-            }
-
-            if (newPassword.length < 6) {
-              showToast('Password must be at least 6 characters.', 'error');
+            const pwdErr = validatePasswordRulesClient(newPassword, confirmPassword);
+            if (pwdErr) {
+              showToast(pwdErr, 'error');
               return;
             }
 
@@ -9248,6 +10050,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
               if (res.ok && data.status === 'success') {
                 showToast(data.message, 'success');
                 passForm.reset();
+                refreshProfRules();
                 // Contextual Routing: Refresh and keep tenant on the Profile -> Change Password page
                 setTimeout(() => {
                   window.location.href = 'tenant_portal.php?section=tenantProfile&tab=changePassword';
@@ -9260,7 +10063,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
             } finally {
               if (btn) {
                 btn.disabled = false;
-                btn.textContent = 'Update Password';
+                btn.textContent = 'save password';
               }
             }
           });
@@ -10039,6 +10842,7 @@ $resolvedTicketsCount = count(array_filter($myTickets, fn($t) => in_array($t['st
       }
 
       window.loadNotifications = function(silent = false) {
+        if (window.MUST_CHANGE_PASSWORD) return;
         if (notifFetchInFlight) return;
         notifFetchInFlight = true;
         fetch('api/notification_api.php?action=list', { cache: 'no-store' })

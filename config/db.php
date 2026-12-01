@@ -108,6 +108,7 @@ require_once dirname(__DIR__) . '/includes/storage_service.php';
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_notes TEXT NULL");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN NOT NULL DEFAULT FALSE");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_acknowledged BOOLEAN NOT NULL DEFAULT FALSE");
+            $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS rental_status VARCHAR(20) NOT NULL DEFAULT 'active'");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS move_out_date DATE NULL");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS monthly_rent DECIMAL(10,2) NULL");

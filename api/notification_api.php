@@ -31,6 +31,10 @@ if (!$user || !isset($user['id'])) {
     exit;
 }
 
+if (Auth::mustChangePassword()) {
+    Auth::emitPasswordChangeRequiredJson();
+}
+
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }

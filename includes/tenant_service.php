@@ -69,7 +69,7 @@ class TenantService
             SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status, receipt_filename
             FROM payments
             WHERE tenant_id = :tid
-              AND (status != 'approved' OR (COALESCE(amount_due, 0) - COALESCE(amount_paid, 0)) > 0.01)
+              AND (LOWER(TRIM(COALESCE(status, ''))) NOT IN ('approved', 'verified', 'paid') OR (COALESCE(amount_due, 0) - COALESCE(amount_paid, 0)) > 0.01)
             ORDER BY billing_cycle DESC, id DESC
         ");
         $itemStmt->execute([':tid' => $tenantId]);
@@ -87,6 +87,7 @@ class TenantService
         $unsettledItems = [];
         $maxOverdueDays = 0;
         $earliestOverdueDueDate = null;
+        $earliestUnpaidDueDate = null;
         foreach ($rawItems as $item) {
             $pTypeLower = strtolower(trim((string)($item['payment_type'] ?? 'rent')));
             $st   = strtolower(trim((string)($item['status'] ?? 'unpaid')));
@@ -103,8 +104,14 @@ class TenantService
 
             $isLateUnpaidItem = ($netBalance > 0.01) && ($pTypeLower !== 'advance payment') && (
                 in_array($st, ['unpaid', 'overdue', 'rejected', 'pending_setup'], true)
-                || ($st !== 'approved' && $st !== 'pending' && $bal > 0.01)
+                || ($st !== 'approved' && $st !== 'verified' && $st !== 'paid' && $st !== 'pending' && $bal > 0.01)
             );
+            if ($isLateUnpaidItem && !empty($dd)) {
+                $ddNorm = date('Y-m-d', strtotime((string)$dd));
+                if ($earliestUnpaidDueDate === null || $ddNorm < $earliestUnpaidDueDate) {
+                    $earliestUnpaidDueDate = $ddNorm;
+                }
+            }
             if ($isLateUnpaidItem && $daysLate !== null && $daysLate > 0) {
                 if ($daysLate > $maxOverdueDays) {
                     $maxOverdueDays = $daysLate;
@@ -164,6 +171,7 @@ class TenantService
             'total_amount_paid'         => $totalPaid,
             'overdue_days'              => $maxOverdueDays,
             'earliest_overdue_due_date' => $earliestOverdueDueDate,
+            'earliest_unpaid_due_date'  => $earliestUnpaidDueDate,
             'unsettled_items'           => $unsettledItems,
             'reasons'                   => $reasons,
             'reason_text'               => !empty($reasons) ? implode(', ', $reasons) : 'All bills and charges are fully settled'
@@ -332,7 +340,7 @@ class TenantService
                     $pdo->commit();
                 }
 
-                $balanceFormatted = number_format((float)($settlement['outstanding_balance'] ?? 0), 2);
+                $balanceFormatted = number_format((float)($settlement['actual_owed'] ?? ($settlement['unpaid_balance'] ?? 0)), 2);
                 return [
                     'status'                   => 'success',
                     'archived'                 => false,
@@ -678,9 +686,11 @@ class TenantService
         foreach ($allPayments as $p) {
             $pType = strtolower(trim((string)($p['payment_type'] ?? 'rent')));
             $pStatus = strtolower(trim((string)($p['status'] ?? '')));
+            $isApprovedStatus = in_array($pStatus, ['approved', 'verified', 'paid'], true);
             $amtDue = (float)($p['amount_due'] ?? 0.0);
             $amtPaid = (float)($p['amount_paid'] ?? 0.0);
-            $remaining = ($pType === 'advance payment') ? 0.0 : max(0.0, $amtDue - $amtPaid);
+            $effectivePaid = ($isApprovedStatus && $amtPaid <= 0.01) ? $amtDue : $amtPaid;
+            $remaining = ($pType === 'advance payment') ? 0.0 : max(0.0, $amtDue - $effectivePaid);
 
             if ($pType === 'rent' && $amtDue > 0.01 && ($latestRentAmountDue <= 0.01)) {
                 $latestRentAmountDue = $amtDue;
@@ -699,12 +709,12 @@ class TenantService
                         }
                     }
                 }
-                if ($pStatus === 'approved') {
+                if ($isApprovedStatus) {
                     $totalVerifiedPaid += ($amtPaid > 0 ? $amtPaid : $amtDue);
                 }
             }
 
-            if ($pType === 'rent' && $pStatus === 'approved' && $remaining <= 0.01) {
+            if ($pType === 'rent' && $isApprovedStatus && $remaining <= 0.01) {
                 if (!empty($p['billing_cycle'])) {
                     $normCycle = date('Y-m-01', strtotime((string)$p['billing_cycle']));
                     if ($latestSettledRentCycle === null || $normCycle > $latestSettledRentCycle) {
@@ -875,5 +885,347 @@ class TenantService
         }
 
         return (int) floor(($refDay->getTimestamp() - $dueDay->getTimestamp()) / 86400);
+    }
+
+    /**
+     * Build a single unified billing summary for an active tenant strictly scoped to their tenant_id,
+     * keeping Tenant Directory Unit Cards, list_active, get_tenant_billing, and Tenant Portal Payment Summary aligned.
+     */
+    public static function buildDirectoryBillingSummary(PDO $pdo, array $tenantUser, ?DateTimeImmutable $referenceNow = null): array
+    {
+        $tid = (int)($tenantUser['id'] ?? 0);
+        $tz = new DateTimeZone('Asia/Manila');
+        $now = $referenceNow ?: self::getManilaNow();
+        $todayStr = $now->format('Y-m-d');
+
+        $extraSpacesStmt = $pdo->prepare("SELECT COALESCE(SUM(monthly_fee), 0) FROM additional_spaces WHERE assigned_tenant_id = :tid AND status = 'occupied'");
+        $extraSpacesStmt->execute([':tid' => $tid]);
+        $extraSpacesFee = round((float)($extraSpacesStmt->fetchColumn() ?: 0.0), 2);
+
+        $payStmt = $pdo->prepare("
+            SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, payment_date, created_at, status, receipt_filename
+            FROM payments
+            WHERE tenant_id = :tid
+            ORDER BY billing_cycle DESC NULLS LAST, id DESC
+        ");
+        $payStmt->execute([':tid' => $tid]);
+        $allPayments = $payStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $settlement = self::checkTenantSettlement($pdo, $tid);
+
+        $baseRent = (float)($tenantUser['monthly_rent'] ?? 0.0);
+        $billingInput = [
+            'id'                 => $tid,
+            'move_in_date'       => !empty($tenantUser['move_in_date']) ? $tenantUser['move_in_date'] : (!empty($tenantUser['created_at']) ? date('Y-m-d', strtotime((string)$tenantUser['created_at'])) : null),
+            'monthly_rent'       => $baseRent,
+            'additional_fee'     => $extraSpacesFee,
+            'total_monthly_rent' => $baseRent + $extraSpacesFee,
+        ];
+        $billingState = self::resolveTenantBillingState($billingInput, $allPayments, $now);
+
+        $actualOwed = round((float)($settlement['actual_owed'] ?? 0.0), 2);
+        $totalPaid = round((float)($settlement['total_amount_paid'] ?? 0.0), 2);
+        $totalDue = round((float)($settlement['total_amount_due'] ?? 0.0), 2);
+        $advanceCredit = round((float)($billingState['advance_credit'] ?? 0.0), 2);
+        $isCreditBalance = !empty($billingState['is_credit_balance']) && $advanceCredit > 0.01;
+        $monthsCovered = ($actualOwed <= 0.01) ? (int)($billingState['months_covered_by_credit'] ?? 0) : 0;
+        $coveredUntilDisplay = trim((string)($billingState['covered_until_display'] ?? ''));
+
+        // Settled for directory standing whenever actualOwed <= 0.01 (even if optional future advance uploads are pending)
+        $isPaidUp = ($actualOwed <= 0.01);
+        $pendingCount = (int)($settlement['pending_count'] ?? 0);
+        $unpaidCount = (int)($settlement['unpaid_count'] ?? 0);
+        $overdueDays = $isPaidUp ? 0 : (int)($settlement['overdue_days'] ?? 0);
+
+        if ($isPaidUp) {
+            $paymentStatus = 'PAID';
+        } elseif ($pendingCount > 0 && $unpaidCount === 0) {
+            $paymentStatus = 'PENDING';
+        } elseif ($overdueDays > 0) {
+            $paymentStatus = 'OVERDUE';
+        } else {
+            $paymentStatus = 'UNPAID';
+        }
+
+        $earliestUnpaidDue = !empty($settlement['earliest_unpaid_due_date']) ? (string)$settlement['earliest_unpaid_due_date'] : '';
+        if (!$isPaidUp && $overdueDays > 0) {
+            $standingLabel = 'Overdue (' . $overdueDays . ' ' . ($overdueDays === 1 ? 'day' : 'days') . ' late)';
+            $standingTone = 'danger';
+        } elseif (!$isPaidUp) {
+            if ($earliestUnpaidDue !== '' && $earliestUnpaidDue === $todayStr) {
+                $standingLabel = 'Unpaid (Due Today)';
+            } elseif ($pendingCount > 0 && $unpaidCount === 0) {
+                $standingLabel = 'Pending Review';
+            } else {
+                $standingLabel = 'Unpaid Balance';
+            }
+            $standingTone = 'warning';
+        } elseif ($monthsCovered > 0) {
+            $standingLabel = $coveredUntilDisplay !== '' ? ('Paid until ' . $coveredUntilDisplay) : 'Paid in Advance';
+            $standingTone = 'success';
+        } else {
+            $standingLabel = 'Up to Date';
+            $standingTone = 'success';
+        }
+
+        $latestDeposit = null;
+        $latestRent = null;
+        $latestReceipt = null;
+        $lastPaidRaw = null;
+        $lastPaidTs = 0;
+
+        foreach ($allPayments as $p) {
+            $pTypeLower = strtolower(trim((string)($p['payment_type'] ?? 'rent')));
+            $pStatus = strtolower(trim((string)($p['status'] ?? '')));
+
+            if ($pTypeLower === 'advance deposit' && $latestDeposit === null) {
+                $latestDeposit = $p;
+            } elseif ($pTypeLower === 'rent' && $latestRent === null) {
+                $latestRent = $p;
+            }
+            if ($latestReceipt === null && !empty($p['receipt_filename']) && trim((string)$p['receipt_filename']) !== '') {
+                $latestReceipt = trim((string)$p['receipt_filename']);
+            }
+            if (in_array($pStatus, ['approved', 'verified', 'paid'], true)) {
+                $rawDate = !empty($p['payment_date']) ? (string)$p['payment_date'] : (!empty($p['created_at']) ? (string)$p['created_at'] : '');
+                if ($rawDate !== '' && ($ts = strtotime($rawDate)) !== false && $ts >= $lastPaidTs) {
+                    $lastPaidTs = $ts;
+                    $lastPaidRaw = date('Y-m-d', $ts);
+                }
+            }
+        }
+
+        $depositAmount = $billingState['monthly_rate'];
+        $depositStatus = 'unpaid';
+        $depositStatusLabel = 'UNPAID';
+        if ($latestDeposit !== null) {
+            $depDue = (float)($latestDeposit['amount_due'] ?? 0.0);
+            $depPaid = (float)($latestDeposit['amount_paid'] ?? 0.0);
+            if ($depDue > 0.01) {
+                $depositAmount = $depDue;
+            } elseif ($depPaid > 0.01) {
+                $depositAmount = $depPaid;
+            }
+            $depSt = strtolower(trim((string)($latestDeposit['status'] ?? 'unpaid')));
+            if (in_array($depSt, ['approved', 'verified', 'paid'], true) || ($depositAmount > 0.01 && $depPaid >= $depositAmount)) {
+                $depositStatus = 'paid';
+                $depositStatusLabel = 'PAID';
+            } elseif ($depSt === 'pending') {
+                $depositStatus = 'pending';
+                $depositStatusLabel = 'PENDING';
+            }
+        }
+
+        if ($isCreditBalance) {
+            $currentBalanceFormatted = '+₱' . number_format($advanceCredit, 2);
+            $currentBalanceValue = -$advanceCredit;
+        } elseif ($actualOwed > 0.01) {
+            $currentBalanceFormatted = '₱' . number_format($actualOwed, 2);
+            $currentBalanceValue = $actualOwed;
+        } else {
+            $currentBalanceFormatted = '₱0.00';
+            $currentBalanceValue = 0.0;
+        }
+
+        return [
+            'settlement'                 => $settlement,
+            'billing_state'              => $billingState,
+            'additional_fee'             => $extraSpacesFee,
+            'monthly_rate'               => $billingState['monthly_rate'],
+            'monthly_rate_formatted'     => '₱' . number_format((float)$billingState['monthly_rate'], 2),
+            'total_amount_due'           => $totalDue,
+            'total_paid'                 => $totalPaid,
+            'total_paid_formatted'       => '₱' . number_format($totalPaid, 2),
+            'actual_owed'                => $actualOwed,
+            'net_balance'                => $settlement['net_balance'],
+            'current_balance'            => $currentBalanceValue,
+            'current_balance_formatted'  => $currentBalanceFormatted,
+            'advance_credit'             => $advanceCredit,
+            'advance_credit_formatted'   => $billingState['advance_credit_formatted'],
+            'is_credit_balance'          => $isCreditBalance,
+            'months_covered_by_credit'   => $monthsCovered,
+            'covered_until_display'      => $coveredUntilDisplay !== '' ? $coveredUntilDisplay : null,
+            'is_paid_and_advanced'       => (bool)$billingState['is_paid_and_advanced'],
+            'is_paid_up'                 => $isPaidUp,
+            'overdue_days'               => $overdueDays,
+            'payment_status'             => $paymentStatus,
+            'standing_label'             => $standingLabel,
+            'standing_tone'              => $standingTone,
+            'next_due_date'              => $billingState['next_due_date'],
+            'next_due_date_formatted'    => $billingState['next_due_display'],
+            'deposit_amount'             => round($depositAmount, 2),
+            'deposit_status'             => $depositStatus,
+            'deposit_status_label'       => $depositStatusLabel,
+            'last_paid_date'             => $lastPaidRaw,
+            'last_paid_date_formatted'   => $lastPaidRaw ? date('M d, Y', strtotime($lastPaidRaw)) : '--/--/--',
+            'latest_rent'                => $latestRent,
+            'latest_deposit'             => $latestDeposit,
+            'latest_receipt_filename'    => $latestReceipt,
+        ];
+    }
+
+    /**
+     * Resolve a stored uploaded media reference (URL, data URI, api/media.php endpoint, local file, or DB fallback).
+     */
+    public static function resolveMediaAssetUrl(?string $rawPath, string $defaultBucket = 'avatars', array $localPrefixes = ['uploads/avatars/', 'uploads/']): string
+    {
+        $raw = trim((string)($rawPath ?? ''));
+        if ($raw === '') {
+            return '';
+        }
+        if (str_starts_with($raw, 'http://') || str_starts_with($raw, 'https://') || str_starts_with($raw, 'data:image/') || str_starts_with($raw, 'api/media.php')) {
+            return $raw;
+        }
+
+        $rootDir = dirname(__DIR__);
+        $clean = ltrim(str_replace('\\', '/', $raw), '/');
+        $clean = preg_replace('/^\.\//', '', $clean);
+        $clean = preg_replace('/^RentConnect\//i', '', $clean);
+        if (str_starts_with($clean, 'api/media.php')) {
+            return $clean;
+        }
+
+        $pathOnly = (string)preg_replace('/[?#].*$/', '', $clean);
+        $suffix = substr($clean, strlen($pathOnly));
+
+        if ($pathOnly !== '' && is_file($rootDir . '/' . $pathOnly)) {
+            return $clean;
+        }
+        $baseName = basename($pathOnly);
+        foreach ($localPrefixes as $prefix) {
+            $normPrefix = trim($prefix, '/') . '/';
+            if ($pathOnly !== '' && is_file($rootDir . '/' . $normPrefix . $pathOnly)) {
+                return $normPrefix . $clean;
+            }
+            if ($baseName !== '' && $baseName !== '.' && is_file($rootDir . '/' . $normPrefix . $baseName)) {
+                return $normPrefix . $baseName . $suffix;
+            }
+        }
+
+        if ($baseName !== '' && $baseName !== '.' && $baseName !== '..') {
+            return 'api/media.php?path=' . rawurlencode($defaultBucket . '/' . $baseName);
+        }
+        return '';
+    }
+
+    public static function resolveAvatarUrl(?string $rawPic): string
+    {
+        return self::resolveMediaAssetUrl($rawPic, 'avatars', ['uploads/avatars/', 'uploads/']);
+    }
+
+    public static function resolveIdDocumentUrl(?string $rawId): string
+    {
+        return self::resolveMediaAssetUrl($rawId, 'id_verifications', ['uploads/id_verifications/', 'uploads/id_photos/', 'uploads/ids/', 'uploads/']);
+    }
+
+    /**
+     * Synchronize settled moved-out tenants into Archive, then return moved-out tenants
+     * who still owe an unpaid balance or have submitted payments awaiting owner verification.
+     */
+    public static function getMovedOutUnsettledTenants(PDO $pdo): array
+    {
+        self::syncMovedOutSettlements($pdo);
+
+        $stmt = $pdo->query("
+            SELECT u.id, u.id AS tenant_id, u.name, u.username, u.email, u.phone, u.birthday,
+                   u.archived_unit_number, u.archived_monthly_rent, u.archived_spaces_text,
+                   u.rental_status, u.move_in_date, u.move_out_date, u.deleted_at, u.created_at, u.updated_at, u.profile_picture,
+                   un.unit_number AS current_unit_number
+            FROM users u
+            LEFT JOIN units un ON u.unit_id = un.id
+            WHERE u.role = 'tenant'
+              AND u.is_active = TRUE
+              AND (u.is_archived = FALSE OR u.is_archived IS NULL)
+              AND u.rental_status = 'moved_out'
+            ORDER BY COALESCE(u.move_out_date, u.updated_at::date) DESC, u.id DESC
+        ");
+        $rows = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
+
+        $todayStr = self::getManilaNow()->format('Y-m-d');
+        $result = [];
+
+        foreach ($rows as $row) {
+            $tid = (int)$row['id'];
+            $settlement = self::checkTenantSettlement($pdo, $tid);
+            if (!empty($settlement['is_settled'])) {
+                continue;
+            }
+
+            $pendingCount = (int)($settlement['pending_count'] ?? 0);
+            $actualOwed = round((float)($settlement['actual_owed'] ?? 0.0), 2);
+            $items = is_array($settlement['unsettled_items'] ?? null) ? $settlement['unsettled_items'] : [];
+
+            $earliestDue = !empty($settlement['earliest_overdue_due_date'])
+                ? (string)$settlement['earliest_overdue_due_date']
+                : (!empty($settlement['earliest_unpaid_due_date']) ? (string)$settlement['earliest_unpaid_due_date'] : '');
+
+            if ($earliestDue === '') {
+                foreach ($items as $it) {
+                    if (!empty($it['due_date'])) {
+                        $cand = date('Y-m-d', strtotime((string)$it['due_date']));
+                        if ($earliestDue === '' || $cand < $earliestDue) {
+                            $earliestDue = $cand;
+                        }
+                    }
+                }
+            }
+
+            $daysOverdue = 0;
+            if ($earliestDue !== '') {
+                $computed = self::computeDaysLate($earliestDue, $todayStr);
+                if ($computed !== null && $computed > 0) {
+                    $daysOverdue = $computed;
+                }
+            }
+
+            $isWaitingApproval = ($pendingCount > 0);
+            $statusType = $isWaitingApproval ? 'waiting_approval' : 'unpaid';
+            if ($isWaitingApproval) {
+                $statusLabel = 'Waiting for Approval';
+            } elseif ($actualOwed > 0.01) {
+                $statusLabel = 'Not Paid Yet (₱' . number_format($actualOwed, 2) . ')';
+            } else {
+                $statusLabel = 'Not Paid Yet';
+            }
+
+            $unitLabel = !empty($row['archived_unit_number'])
+                ? (string)$row['archived_unit_number']
+                : (!empty($row['current_unit_number']) ? (string)$row['current_unit_number'] : 'Unit N/A');
+            if ($unitLabel !== 'Unit N/A' && !preg_match('/^unit\b/i', trim($unitLabel))) {
+                $unitLabel = 'Unit ' . trim($unitLabel);
+            }
+
+            $dueDateFmt = $earliestDue !== '' ? date('M d, Y', strtotime($earliestDue)) : '—';
+            if ($earliestDue !== '') {
+                $dueOverdueText = $daysOverdue > 0
+                    ? ("Due {$dueDateFmt} • {$daysOverdue} " . ($daysOverdue === 1 ? 'day' : 'days') . ' overdue')
+                    : ("Due {$dueDateFmt} • 0 days");
+            } else {
+                $dueOverdueText = '0 days';
+            }
+
+            $row['archived_unit_number'] = $unitLabel;
+            $row['formatted_move_in'] = !empty($row['move_in_date']) ? date('M j, Y', strtotime((string)$row['move_in_date'])) : 'Not set';
+            $row['formatted_move_out'] = !empty($row['move_out_date'])
+                ? date('M j, Y', strtotime((string)$row['move_out_date']))
+                : (!empty($row['deleted_at']) ? date('M j, Y', strtotime((string)$row['deleted_at'])) : 'Not set');
+            $row['avatar_url'] = self::resolveAvatarUrl($row['profile_picture'] ?? null);
+            $row['initial'] = strtoupper(mb_substr(trim((string)($row['name'] ?? 'T')), 0, 1, 'UTF-8')) ?: 'T';
+            $row['actual_owed'] = $actualOwed;
+            $row['actual_owed_formatted'] = '₱' . number_format($actualOwed, 2);
+            $row['pending_count'] = $pendingCount;
+            $row['unpaid_count'] = (int)($settlement['unpaid_count'] ?? 0);
+            $row['due_date'] = $earliestDue !== '' ? $earliestDue : null;
+            $row['due_date_formatted'] = $dueDateFmt;
+            $row['days_overdue'] = $daysOverdue;
+            $row['due_overdue_display'] = $dueOverdueText;
+            $row['unsettled_status_type'] = $statusType;
+            $row['unsettled_status_label'] = $statusLabel;
+            $row['is_settled'] = false;
+
+            $result[] = $row;
+        }
+
+        return $result;
     }
 }

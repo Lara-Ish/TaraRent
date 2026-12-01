@@ -37,71 +37,15 @@ $pdo = Database::getConnection();
  */
 function resolveDirectoryAvatarUrl(?string $profilePicture): string
 {
-    $pic = trim((string)($profilePicture ?? ''));
-    if ($pic === '') {
-        return '';
-    }
-    if (str_starts_with($pic, 'http://') || str_starts_with($pic, 'https://') || str_starts_with($pic, 'data:image/')) {
-        return $pic;
-    }
-
-    $rootDir = dirname(__DIR__);
-    $clean = ltrim(str_replace('\\', '/', $pic), '/');
-    $clean = preg_replace('/^\.\//', '', $clean);
-    $clean = preg_replace('/^RentConnect\//i', '', $clean);
-    $pathOnly = preg_replace('/[?#].*$/', '', $clean);
-
-    if ($pathOnly !== '' && is_file($rootDir . '/' . $pathOnly)) {
-        return $clean;
-    }
-
-    if ($pathOnly !== '' && is_file($rootDir . '/uploads/' . $pathOnly)) {
-        return 'uploads/' . $clean;
-    }
-
-    $baseName = basename($pathOnly);
-    if ($baseName !== '' && $baseName !== '.' && is_file($rootDir . '/uploads/avatars/' . $baseName)) {
-        $suffix = substr($clean, strlen($pathOnly));
-        return 'uploads/avatars/' . $baseName . $suffix;
-    }
-
-    return '';
+    return TenantService::resolveAvatarUrl($profilePicture);
 }
 
 /**
  * Resolve a tenant's uploaded Valid ID image path or URL if it exists on the server.
- * Returns empty string when missing so modals can show a clean fallback notice instead of a broken image.
  */
 function resolveDirectoryIdPhotoUrl(?string $idPhotoFilename): string
 {
-    $raw = trim((string)($idPhotoFilename ?? ''));
-    if ($raw === '') {
-        return '';
-    }
-    if (str_starts_with($raw, 'http://') || str_starts_with($raw, 'https://')) {
-        return $raw;
-    }
-
-    $rootDir = dirname(__DIR__);
-    $clean = ltrim(str_replace('\\', '/', $raw), '/');
-    $base = basename($clean);
-    $candidates = [];
-    if ($clean !== '') {
-        $candidates[] = $clean;
-    }
-    if ($base !== '') {
-        $candidates[] = 'uploads/id_verifications/' . $base;
-        $candidates[] = 'uploads/id_photos/' . $base;
-        $candidates[] = 'uploads/' . $base;
-    }
-
-    foreach ($candidates as $rel) {
-        if (is_file($rootDir . '/' . $rel) && filesize($rootDir . '/' . $rel) > 0) {
-            return $rel;
-        }
-    }
-
-    return '';
+    return TenantService::resolveIdDocumentUrl($idPhotoFilename);
 }
 
 try {
@@ -198,72 +142,50 @@ try {
                 $tenant['id_photo_filename'] = null;
             }
 
-            // Fetch latest Rent payment record
-            $pRentStmt = $pdo->prepare("
-                SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, payment_date, status, receipt_filename
-                FROM payments 
-                WHERE tenant_id = :tid AND payment_type = 'Rent'
-                ORDER BY id DESC LIMIT 1
-            ");
-            $pRentStmt->execute([':tid' => $tId]);
-            $latestRent = $pRentStmt->fetch(PDO::FETCH_ASSOC);
+            // Unified billing summary strictly scoped to this active tenant_id
+            $summary = TenantService::buildDirectoryBillingSummary($pdo, $tenant);
+            $billingState = $summary['billing_state'];
+            $settlement = $summary['settlement'];
+            $latestRent = $summary['latest_rent'];
+            $latestDeposit = $summary['latest_deposit'];
 
-            // Resolve real-time Next Due Date & Advance Credit Balance (including recurring add-ons)
-            $extraSpacesStmt = $pdo->prepare("SELECT COALESCE(SUM(monthly_fee), 0) FROM additional_spaces WHERE assigned_tenant_id = :tid AND status = 'occupied'");
-            $extraSpacesStmt->execute([':tid' => $tId]);
-            $extraSpacesFee = (float)($extraSpacesStmt->fetchColumn() ?: 0.0);
-            $tenant['additional_fee'] = $extraSpacesFee;
-            $tenant['total_monthly_rent'] = (float)($tenant['monthly_rent'] ?? 0.0) + $extraSpacesFee;
-
-            $pAllStmt = $pdo->prepare("
-                SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status
-                FROM payments
-                WHERE tenant_id = :tid
-                ORDER BY billing_cycle DESC NULLS LAST, id DESC
-            ");
-            $pAllStmt->execute([':tid' => $tId]);
-            $allTenantPays = $pAllStmt->fetchAll(PDO::FETCH_ASSOC);
-            $settlement = TenantService::checkTenantSettlement($pdo, $tId);
-            $tenant['is_paid_up'] = (bool)($settlement['is_settled'] ?? false);
-            $tenant['overdue_days'] = (int)($settlement['overdue_days'] ?? 0);
+            $tenant['additional_fee'] = $summary['additional_fee'];
+            $tenant['total_monthly_rent'] = $summary['monthly_rate'];
+            $tenant['monthly_rate'] = $summary['monthly_rate'];
+            $tenant['monthly_rate_formatted'] = $summary['monthly_rate_formatted'];
+            $tenant['total_paid'] = $summary['total_paid'];
+            $tenant['total_paid_formatted'] = $summary['total_paid_formatted'];
+            $tenant['actual_owed'] = $summary['actual_owed'];
+            $tenant['current_balance'] = $summary['current_balance'];
+            $tenant['current_balance_formatted'] = $summary['current_balance_formatted'];
+            $tenant['is_paid_up'] = $summary['is_paid_up'];
+            $tenant['overdue_days'] = $summary['overdue_days'];
+            $tenant['payment_status'] = $summary['payment_status'];
+            $tenant['standing_label'] = $summary['standing_label'];
+            $tenant['standing_tone'] = $summary['standing_tone'];
+            $tenant['deposit_amount'] = $summary['deposit_amount'];
+            $tenant['deposit_status'] = $summary['deposit_status'];
+            $tenant['deposit_status_label'] = $summary['deposit_status_label'];
+            $tenant['last_paid_date'] = $summary['last_paid_date'];
+            $tenant['last_paid_date_formatted'] = $summary['last_paid_date_formatted'];
             $tenant['settlement'] = $settlement;
+            $tenant['next_due_date'] = $summary['next_due_date'];
+            $tenant['next_due_date_formatted'] = $summary['next_due_date_formatted'];
+            $tenant['is_paid_and_advanced'] = $summary['is_paid_and_advanced'];
+            $tenant['advance_credit'] = $summary['advance_credit'];
+            $tenant['advance_credit_formatted'] = $summary['advance_credit_formatted'];
+            $tenant['is_credit_balance'] = $summary['is_credit_balance'];
+            $tenant['months_covered_by_credit'] = $summary['months_covered_by_credit'];
+            $tenant['covered_until_display'] = $summary['covered_until_display'];
+            $tenant['net_balance'] = $summary['net_balance'];
+            $tenant['latest_receipt_filename'] = $summary['latest_receipt_filename'];
 
-            $billingState = TenantService::resolveTenantBillingState($tenant, $allTenantPays);
-            $tenant['next_due_date'] = $billingState['next_due_date'];
-            $tenant['next_due_date_formatted'] = $billingState['next_due_display'];
-            $tenant['is_paid_and_advanced'] = $billingState['is_paid_and_advanced'];
-            $tenant['advance_credit'] = $billingState['advance_credit'];
-            $tenant['advance_credit_formatted'] = $billingState['advance_credit_formatted'];
-            $tenant['is_credit_balance'] = $billingState['is_credit_balance'];
-            $tenant['months_covered_by_credit'] = $billingState['months_covered_by_credit'];
-            $tenant['covered_until_display'] = $billingState['covered_until_display'];
-            $tenant['net_balance'] = $billingState['net_balance'];
             if (!empty($billingState['next_due_date'])) {
                 try {
                     $pdo->prepare("UPDATE users SET next_due_date = :nd WHERE id = :id")
                         ->execute([':nd' => $billingState['next_due_date'], ':id' => $tId]);
                 } catch (Throwable $ndSyncEx) {}
             }
-
-            // Fetch Deposit payment record
-            $pDepStmt = $pdo->prepare("
-                SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, payment_date, status, receipt_filename
-                FROM payments 
-                WHERE tenant_id = :tid AND payment_type = 'Advance Deposit'
-                ORDER BY id DESC LIMIT 1
-            ");
-            $pDepStmt->execute([':tid' => $tId]);
-            $latestDeposit = $pDepStmt->fetch(PDO::FETCH_ASSOC);
-
-            // Fallback: latest uploaded proof across any payment row if latest Rent/Deposit row has none yet
-            $pAnyReceiptStmt = $pdo->prepare("
-                SELECT receipt_filename
-                FROM payments
-                WHERE tenant_id = :tid AND receipt_filename IS NOT NULL AND TRIM(receipt_filename) != ''
-                ORDER BY id DESC LIMIT 1
-            ");
-            $pAnyReceiptStmt->execute([':tid' => $tId]);
-            $tenant['latest_receipt_filename'] = $pAnyReceiptStmt->fetchColumn() ?: null;
 
             echo json_encode([
                 'status'         => 'success',
@@ -274,8 +196,10 @@ try {
             exit;
         }
 
-        // ACTION: List Archived Tenants with Search & Financial Summary
+        // ACTION: List Archived Tenants (Split: Moved-Out Unsettled vs Fully Settled Archived)
         if ($action === 'list_archived') {
+            $unsettledMovedOut = TenantService::getMovedOutUnsettledTenants($pdo);
+
             $search = trim((string)($_GET['search'] ?? ''));
             $params = [];
             $whereClause = "u.role = 'tenant' AND (u.is_archived = TRUE OR u.deleted_at IS NOT NULL)";
@@ -312,12 +236,17 @@ try {
                 $at['total_paid_formatted'] = '₱' . number_format((float)$at['total_paid'], 2);
                 $at['avatar_url'] = resolveDirectoryAvatarUrl($at['profile_picture'] ?? null);
                 $at['initial'] = strtoupper(mb_substr(trim(explode(' ', trim($at['name']))[0]), 0, 1, 'UTF-8')) ?: 'T';
+                $at['is_settled'] = true;
             }
+            unset($at);
 
             echo json_encode([
-                'status' => 'success',
-                'count' => count($archivedTenants),
-                'archived_tenants' => $archivedTenants
+                'status'                 => 'success',
+                'count'                  => count($archivedTenants),
+                'archived_tenants'       => $archivedTenants,
+                'unsettled_count'        => count($unsettledMovedOut),
+                'unsettled_moved_out'    => $unsettledMovedOut,
+                'total_combined_count'   => count($archivedTenants) + count($unsettledMovedOut)
             ]);
             exit;
         }
@@ -517,26 +446,12 @@ try {
         }
 
         $unpaidMovedOutTenants = [];
-        $listAllPaysStmt = $pdo->prepare("SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status FROM payments WHERE tenant_id = :tid ORDER BY billing_cycle DESC NULLS LAST, id DESC");
-        $listExtraFeeStmt = $pdo->prepare("SELECT COALESCE(SUM(monthly_fee), 0) FROM additional_spaces WHERE assigned_tenant_id = :tid AND status = 'occupied'");
         foreach ($allTenants as $t) {
             $uId = (int)($t['unit_id'] ?? 0);
             $tId = (int)$t['id'];
-            $settlement = TenantService::checkTenantSettlement($pdo, $tId);
-            $isPaidUp = (bool)($settlement['is_settled'] ?? false);
-
-            $listExtraFeeStmt->execute([':tid' => $tId]);
-            $tExtraFee = (float)($listExtraFeeStmt->fetchColumn() ?: 0.0);
-            $listAllPaysStmt->execute([':tid' => $tId]);
-            $tPaysList = $listAllPaysStmt->fetchAll(PDO::FETCH_ASSOC);
-            $tBillingInput = [
-                'id' => $tId,
-                'move_in_date' => $t['move_in_date'] ?: date('Y-m-d', strtotime($t['created_at'])),
-                'monthly_rent' => (float)$t['monthly_rent'],
-                'additional_fee' => $tExtraFee,
-                'total_monthly_rent' => (float)$t['monthly_rent'] + $tExtraFee,
-            ];
-            $tBillingState = TenantService::resolveTenantBillingState($tBillingInput, $tPaysList);
+            $summary = TenantService::buildDirectoryBillingSummary($pdo, $t);
+            $settlement = $summary['settlement'];
+            $isPaidUp = $summary['is_paid_up'];
 
             $rawVStatus = strtolower(trim((string)($t['verification_status'] ?? 'unverified')));
             $isVerifiedTenant = filter_var($t['is_verified'] ?? false, FILTER_VALIDATE_BOOLEAN) && ($rawVStatus === 'verified');
@@ -546,16 +461,33 @@ try {
                 'unit_id'                        => $uId,
                 'unit_number'                    => $t['unit_number'],
                 'monthly_rent'                   => (float)$t['monthly_rent'],
-                'additional_fee'                 => $tExtraFee,
-                'total_monthly_rent'             => $tBillingInput['total_monthly_rent'],
-                'next_due_date'                  => $tBillingState['next_due_date'],
-                'next_due_date_formatted'        => $tBillingState['next_due_display'],
-                'is_paid_and_advanced'           => $tBillingState['is_paid_and_advanced'],
-                'advance_credit'                 => $tBillingState['advance_credit'],
-                'advance_credit_formatted'       => $tBillingState['advance_credit_formatted'],
-                'is_credit_balance'              => $tBillingState['is_credit_balance'],
-                'months_covered_by_credit'       => $tBillingState['months_covered_by_credit'],
-                'covered_until_display'          => $tBillingState['covered_until_display'],
+                'additional_fee'                 => $summary['additional_fee'],
+                'total_monthly_rent'             => $summary['monthly_rate'],
+                'monthly_rate'                   => $summary['monthly_rate'],
+                'monthly_rate_formatted'         => $summary['monthly_rate_formatted'],
+                'total_paid'                     => $summary['total_paid'],
+                'total_paid_formatted'           => $summary['total_paid_formatted'],
+                'actual_owed'                    => $summary['actual_owed'],
+                'current_balance'                => $summary['current_balance'],
+                'current_balance_formatted'      => $summary['current_balance_formatted'],
+                'payment_status'                 => $summary['payment_status'],
+                'standing_label'                 => $summary['standing_label'],
+                'standing_tone'                  => $summary['standing_tone'],
+                'deposit_amount'                 => $summary['deposit_amount'],
+                'deposit_status'                 => $summary['deposit_status'],
+                'deposit_status_label'           => $summary['deposit_status_label'],
+                'last_paid_date'                 => $summary['last_paid_date'],
+                'last_paid_date_formatted'       => $summary['last_paid_date_formatted'],
+                'latest_receipt_filename'        => $summary['latest_receipt_filename'],
+                'next_due_date'                  => $summary['next_due_date'],
+                'next_due_date_formatted'        => $summary['next_due_date_formatted'],
+                'is_paid_and_advanced'           => $summary['is_paid_and_advanced'],
+                'advance_credit'                 => $summary['advance_credit'],
+                'advance_credit_formatted'       => $summary['advance_credit_formatted'],
+                'is_credit_balance'              => $summary['is_credit_balance'],
+                'months_covered_by_credit'       => $summary['months_covered_by_credit'],
+                'covered_until_display'          => $summary['covered_until_display'],
+                'net_balance'                    => $summary['net_balance'],
                 'name'                           => $t['name'],
                 'username'                       => $t['username'],
                 'email'                          => $t['email'],
@@ -583,7 +515,7 @@ try {
                 'profile_picture'                => $t['profile_picture'] ?: null,
                 'avatar_url'                     => resolveDirectoryAvatarUrl($t['profile_picture'] ?? null),
                 'is_paid_up'                     => $isPaidUp,
-                'overdue_days'                   => (int)($settlement['overdue_days'] ?? 0),
+                'overdue_days'                   => $summary['overdue_days'],
                 'settlement'                     => $settlement
             ];
 
@@ -1237,6 +1169,24 @@ try {
                 exit;
             }
 
+            if (!preg_match('/^\d{11}$/', $phone) || !preg_match('/^\d{11}$/', $emergencyPhone)) {
+                http_response_code(422);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => 'Contact number must be exactly 11 digits (numbers only).'
+                ]);
+                exit;
+            }
+
+            if ($emergencyRel === '') {
+                http_response_code(422);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => 'Please select or specify the emergency contact relationship.'
+                ]);
+                exit;
+            }
+
             // Check if unit exists & fetch hardcoded configuration
             $unitCheck = $pdo->prepare("SELECT id, unit_number, bedrooms, monthly_rent FROM units WHERE id = :id LIMIT 1");
             $unitCheck->execute([':id' => $unitId]);
@@ -1357,12 +1307,12 @@ try {
                     unit_id, monthly_rent, username, name, email, password_hash, role, verification_status, phone, 
                     birthday, emergency_contact, emergency_contact_name, 
                     emergency_contact_relationship, emergency_contact_phone, 
-                    move_in_date, total_occupants, adults_count, kids_count, is_active, created_at
+                    move_in_date, total_occupants, adults_count, kids_count, is_active, must_change_password, created_at
                 ) VALUES (
                     :unit_id, :monthly_rent, :username, :name, :email, :password_hash, 'tenant', 'unverified', :phone,
                     :birthday, :emergency_contact, :emergency_contact_name,
                     :emergency_contact_relationship, :emergency_contact_phone,
-                    :move_in_date, :total_occupants, :adults_count, :kids_count, TRUE, NOW()
+                    :move_in_date, :total_occupants, :adults_count, :kids_count, TRUE, TRUE, NOW()
                 )
             ");
             $insertStmt->execute([

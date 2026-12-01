@@ -76,7 +76,11 @@ class AccessControl
         $stmt = $pdo->prepare("
             SELECT id, name, username, email, role, phone, unit_id,
                    is_active, is_archived, rental_status, verification_status,
-                   is_verified, move_out_date, profile_picture, deleted_at
+                   is_verified, COALESCE(must_change_password, FALSE) AS must_change_password,
+                   id_type, id_photo_filename, id_photo_back_filename,
+                   pending_id_path, pending_id_back_path, pending_id_type,
+                   id_submitted_at, id_verified_at, created_at,
+                   move_out_date, profile_picture, deleted_at
             FROM users
             WHERE id = :id
             LIMIT 1
@@ -264,6 +268,10 @@ class AccessControl
 
         if ($status['role'] === 'landlord') {
             return $status;
+        }
+
+        if (Auth::mustChangePassword()) {
+            Auth::emitPasswordChangeRequiredJson();
         }
 
         // Rule 2: Silent lockout for moved-out tenants with zero balance

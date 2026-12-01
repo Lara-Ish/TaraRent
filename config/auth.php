@@ -98,15 +98,70 @@ class Auth {
      * Store user identity fields in the active PHP session.
      */
     private static function populateSession(array $user): void {
-        $_SESSION['user_id']     = (int)$user['id'];
-        $_SESSION['username']    = $user['username'];
-        $_SESSION['name']        = $user['name'];
-        $_SESSION['email']       = $user['email'];
-        $_SESSION['role']        = $user['role'];
-        $_SESSION['phone']       = $user['phone'];
-        $_SESSION['unit_id']     = !empty($user['unit_id']) ? (int)$user['unit_id'] : null;
-        $_SESSION['unit_number'] = $user['unit_number'] ?? null;
-        $_SESSION['user']        = $user;
+        $_SESSION['user_id']              = (int)$user['id'];
+        $_SESSION['username']             = $user['username'];
+        $_SESSION['name']                 = $user['name'];
+        $_SESSION['email']                = $user['email'];
+        $_SESSION['role']                 = $user['role'];
+        $_SESSION['phone']                = $user['phone'];
+        $_SESSION['unit_id']              = !empty($user['unit_id']) ? (int)$user['unit_id'] : null;
+        $_SESSION['unit_number']          = $user['unit_number'] ?? null;
+        $_SESSION['must_change_password'] = AccessControl::toBoolean($user['must_change_password'] ?? false);
+        $_SESSION['user']                 = $user;
+    }
+
+    /**
+     * Check whether the currently authenticated session requires a mandatory first-login password change.
+     */
+    public static function mustChangePassword(): bool {
+        return !empty($_SESSION['must_change_password']);
+    }
+
+    /**
+     * Clear the must_change_password flag in the active PHP session after a successful password update.
+     */
+    public static function clearMustChangePasswordFlag(): void {
+        $_SESSION['must_change_password'] = false;
+        if (isset($_SESSION['user']) && is_array($_SESSION['user'])) {
+            $_SESSION['user']['must_change_password'] = false;
+        }
+    }
+
+    /**
+     * Emit a standardized 403 JSON response blocking API actions until initial password is changed.
+     */
+    public static function emitPasswordChangeRequiredJson(): void {
+        if (!headers_sent()) {
+            header('Content-Type: application/json; charset=UTF-8');
+            http_response_code(403);
+        }
+        echo json_encode([
+            'status'  => 'error',
+            'success' => false,
+            'code'    => 'PASSWORD_CHANGE_REQUIRED',
+            'message' => 'Please change your initial password before accessing portal features.'
+        ]);
+        exit;
+    }
+
+    /**
+     * Validate a new password against TaraRent password policy across all password-change flows.
+     * Rules: >= 8 chars, >= 1 digit, matches confirmation, and not equal to current/initial hash.
+     */
+    public static function validateNewPassword(string $newPassword, string $confirmPassword, ?string $currentHash = null): ?string {
+        if (strlen($newPassword) < 8) {
+            return 'Password must be at least 8 characters long.';
+        }
+        if (!preg_match('/[0-9]/', $newPassword)) {
+            return 'Password must contain at least 1 number.';
+        }
+        if ($newPassword !== $confirmPassword) {
+            return 'Passwords do not match.';
+        }
+        if (!empty($currentHash) && password_verify($newPassword, (string)$currentHash)) {
+            return 'You cannot use your current/initial password as your new password.';
+        }
+        return null;
     }
 
     /**
@@ -218,6 +273,7 @@ class Auth {
             $pdo = Database::getConnection();
             $stmt = $pdo->prepare("
                 SELECT u.id, u.unit_id, u.username, u.name, u.email, u.password_hash, u.role, u.phone, u.is_active,
+                       COALESCE(u.must_change_password, FALSE) AS must_change_password,
                        un.unit_number
                 FROM users u
                 LEFT JOIN units un ON u.unit_id = un.id
@@ -287,7 +343,7 @@ class Auth {
             $sessionToken = (string)($_SESSION['session_token'] ?? '');
             try {
                 $pdo = Database::getConnection();
-                $stmt = $pdo->prepare("SELECT active_session_token, is_active FROM users WHERE id = :id LIMIT 1");
+                $stmt = $pdo->prepare("SELECT active_session_token, is_active, COALESCE(must_change_password, FALSE) AS must_change_password FROM users WHERE id = :id LIMIT 1");
                 $stmt->execute([':id' => $userId]);
                 $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -296,6 +352,8 @@ class Auth {
                     self::logout(false);
                     return false;
                 }
+
+                $_SESSION['must_change_password'] = AccessControl::toBoolean($row['must_change_password'] ?? false);
 
                 $dbToken = (string)($row['active_session_token'] ?? '');
                 if ($dbToken !== '' && !self::validateTokenMatch($sessionToken, $dbToken)) {
@@ -344,7 +402,8 @@ class Auth {
             'phone' => $_SESSION['phone'] ?? '',
             'unit_id' => isset($_SESSION['unit_id']) ? (int)$_SESSION['unit_id'] : null,
             'unit_number' => $_SESSION['unit_number'] ?? null,
-            'unit_name' => $_SESSION['unit_name'] ?? null
+            'unit_name' => $_SESSION['unit_name'] ?? null,
+            'must_change_password' => !empty($_SESSION['must_change_password'])
         ];
     }
 
@@ -387,7 +446,7 @@ class Auth {
     /**
      * Require authentication for JSON API endpoints and emit structured 401/403 codes.
      */
-    public static function requireAuthJson(?string $requiredRole = null): void {
+    public static function requireAuthJson(?string $requiredRole = null, bool $allowDuringPasswordGate = false): void {
         if (!self::check(true)) {
             if (!headers_sent()) {
                 header('Content-Type: application/json; charset=UTF-8');
@@ -432,6 +491,10 @@ class Auth {
                 ]);
                 exit;
             }
+        }
+
+        if (!$allowDuringPasswordGate && self::mustChangePassword()) {
+            self::emitPasswordChangeRequiredJson();
         }
     }
 
@@ -494,6 +557,7 @@ class Auth {
         $stmt = $pdo->prepare("
             SELECT u.id, u.unit_id, u.username, u.name, u.email, u.password_hash, u.role, u.phone,
                    u.is_active, u.is_archived, u.rental_status, u.deleted_at,
+                   COALESCE(u.must_change_password, FALSE) AS must_change_password,
                    un.unit_number
             FROM users u
             LEFT JOIN units un ON u.unit_id = un.id

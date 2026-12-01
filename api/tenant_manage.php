@@ -83,8 +83,8 @@ try {
             // Create new tenant user
             $passwordHash = password_hash($password, PASSWORD_BCRYPT);
             $insertUser = $pdo->prepare("
-                INSERT INTO users (username, name, email, password_hash, role, phone, is_active, created_at)
-                VALUES (:u, :n, :e, :p, 'tenant', :ph, TRUE, NOW())
+                INSERT INTO users (username, name, email, password_hash, role, phone, is_active, must_change_password, created_at)
+                VALUES (:u, :n, :e, :p, 'tenant', :ph, TRUE, TRUE, NOW())
             ");
             $insertUser->execute([
                 ':u' => $username,

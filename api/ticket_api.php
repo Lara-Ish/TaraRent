@@ -10,6 +10,7 @@ header('Content-Type: application/json; charset=UTF-8');
 
 require_once __DIR__ . '/../config/auth.php';
 require_once __DIR__ . '/../includes/notification_service.php';
+require_once __DIR__ . '/../includes/tenant_service.php';
 require_once __DIR__ . '/../includes/email_service.php';
 require_once __DIR__ . '/../includes/sms_service.php';
 $requestMethod = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -437,7 +438,7 @@ try {
 
         if ($ticketId > 0) {
             $query = "
-                SELECT mt.*, u.name AS tenant_name, u.email AS tenant_email, u.phone AS tenant_phone, un.unit_number
+                SELECT mt.*, u.name AS tenant_name, u.email AS tenant_email, u.phone AS tenant_phone, u.profile_picture AS tenant_profile_picture, un.unit_number
                 FROM maintenance_tickets mt
                 JOIN users u ON mt.tenant_id = u.id
                 LEFT JOIN units un ON mt.unit_id = un.id
@@ -461,6 +462,7 @@ try {
             }
 
             $ticket['status'] = $normalizeStatus($ticket['status']);
+            $ticket['tenant_avatar_url'] = TenantService::resolveAvatarUrl($ticket['tenant_profile_picture'] ?? null);
 
             echo json_encode([
                 'status' => 'success',
@@ -471,7 +473,7 @@ try {
 
         // List maintenance requests with strict tenant filtering and optional status query filter
         $query = "
-            SELECT mt.*, u.name AS tenant_name, u.email AS tenant_email, u.phone AS tenant_phone, un.unit_number
+            SELECT mt.*, u.name AS tenant_name, u.email AS tenant_email, u.phone AS tenant_phone, u.profile_picture AS tenant_profile_picture, un.unit_number
             FROM maintenance_tickets mt
             JOIN users u ON mt.tenant_id = u.id
             LEFT JOIN units un ON mt.unit_id = un.id
@@ -508,6 +510,7 @@ try {
 
         foreach ($tickets as &$t) {
             $t['status'] = $normalizeStatus($t['status']);
+            $t['tenant_avatar_url'] = TenantService::resolveAvatarUrl($t['tenant_profile_picture'] ?? null);
         }
         unset($t);
 

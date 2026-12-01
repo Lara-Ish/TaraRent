@@ -12,6 +12,7 @@ header('Content-Type: application/json; charset=UTF-8');
 
 require_once __DIR__ . '/../config/auth.php';
 require_once __DIR__ . '/../includes/notification_service.php';
+require_once __DIR__ . '/../includes/tenant_service.php';
 require_once __DIR__ . '/../includes/email_service.php';
 require_once __DIR__ . '/../includes/sms_service.php';
 
@@ -451,6 +452,7 @@ try {
                 echo json_encode(['status' => 'error', 'message' => 'General report not found or access restricted.']);
                 exit;
             }
+            $report['tenant_avatar_url'] = TenantService::resolveAvatarUrl($report['tenant_profile_picture'] ?? null);
 
             echo json_encode([
                 'status' => 'success',
@@ -479,6 +481,10 @@ try {
         $stmt = $pdo->prepare($query);
         $stmt->execute($params);
         $reports = $stmt->fetchAll();
+        foreach ($reports as &$repRow) {
+            $repRow['tenant_avatar_url'] = TenantService::resolveAvatarUrl($repRow['tenant_profile_picture'] ?? null);
+        }
+        unset($repRow);
 
         $pendingCount = count(array_filter($reports, fn($r) => $r['status'] === 'Pending'));
         $reviewedCount = count($reports) - $pendingCount;

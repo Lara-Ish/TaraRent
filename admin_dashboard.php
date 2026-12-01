@@ -140,61 +140,59 @@ foreach ($units as $u) {
     $unitsWithTenants[$uId]['tenants'] = [];
 }
 function resolveDirectoryTenantAvatarUrl(?string $rawPic): string {
-    $pic = trim((string)($rawPic ?? ''));
-    if ($pic === '') {
-        return '';
-    }
-    if (str_starts_with($pic, 'http://') || str_starts_with($pic, 'https://') || str_starts_with($pic, 'data:image/')) {
-        return $pic;
-    }
-    $clean = ltrim(str_replace('\\', '/', $pic), '/');
-    $clean = preg_replace('/^\.\//', '', $clean);
-    $clean = preg_replace('/^RentConnect\//i', '', $clean);
-    $pathOnly = preg_replace('/[?#].*$/', '', $clean);
-
-    if ($pathOnly !== '' && is_file(__DIR__ . '/' . $pathOnly)) {
-        return $clean;
-    }
-    if ($pathOnly !== '' && is_file(__DIR__ . '/uploads/' . $pathOnly)) {
-        return 'uploads/' . $clean;
-    }
-    $baseName = basename($pathOnly);
-    if ($baseName !== '' && $baseName !== '.' && is_file(__DIR__ . '/uploads/avatars/' . $baseName)) {
-        return 'uploads/avatars/' . $baseName . substr($clean, strlen($pathOnly));
-    }
-    return '';
+    return TenantService::resolveAvatarUrl($rawPic);
 }
 
-$dirPayStmt = $pdo->prepare("SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status FROM payments WHERE tenant_id = :tid ORDER BY billing_cycle DESC NULLS LAST, id DESC");
-$dirExtraFeeStmt = $pdo->prepare("SELECT COALESCE(SUM(monthly_fee), 0) FROM additional_spaces WHERE assigned_tenant_id = :tid AND status = 'occupied'");
+function renderOwnerTenantAvatarHtml(string $name, ?string $avatarUrl, ?string $rawPic = null, int $size = 32): string {
+    $resolved = trim((string)($avatarUrl ?? ''));
+    if ($resolved === '') {
+        $resolved = TenantService::resolveAvatarUrl($rawPic);
+    }
+    $initial = strtoupper(mb_substr(trim($name) ?: 'T', 0, 1, 'UTF-8')) ?: 'T';
+    $safeName = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
+    $safeInitial = htmlspecialchars($initial, ENT_QUOTES, 'UTF-8');
+    $fontSize = max(10, (int)round($size * 0.4));
+    $fallbackStyle = "width: {$size}px; height: {$size}px; border-radius: 50%; background: linear-gradient(135deg, #B58F53, #56380E); color: #fffdf8; font-weight: 800; font-size: {$fontSize}px; align-items: center; justify-content: center; flex-shrink: 0;";
+    if ($resolved !== '') {
+        $safeUrl = htmlspecialchars($resolved, ENT_QUOTES, 'UTF-8');
+        return "<img src=\"{$safeUrl}\" alt=\"{$safeName}\" style=\"width: {$size}px; height: {$size}px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0; display: block;\" onerror=\"this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';\"><span style=\"display: none; {$fallbackStyle}\">{$safeInitial}</span>";
+    }
+    return "<span style=\"display: flex; {$fallbackStyle}\">{$safeInitial}</span>";
+}
+
 foreach ($allTenants as $t) {
     $uId = (int)($t['unit_id'] ?? 0);
     $tId = (int)$t['id'];
-    $settlement = TenantService::checkTenantSettlement($pdo, $tId);
-    $t['settlement'] = $settlement;
-    $t['is_paid_up'] = (bool)($settlement['is_settled'] ?? false);
-    $t['overdue_days'] = (int)($settlement['overdue_days'] ?? 0);
-
-    $dirExtraFeeStmt->execute([':tid' => $tId]);
-    $tExtraFee = (float)($dirExtraFeeStmt->fetchColumn() ?: 0.0);
-    $dirPayStmt->execute([':tid' => $tId]);
-    $tPayRows = $dirPayStmt->fetchAll(PDO::FETCH_ASSOC);
-    $tBillingState = TenantService::resolveTenantBillingState([
-        'id' => $tId,
-        'move_in_date' => $t['move_in_date'] ?? null,
-        'monthly_rent' => (float)($t['monthly_rent'] ?? 0),
-        'additional_fee' => $tExtraFee,
-        'total_monthly_rent' => (float)($t['monthly_rent'] ?? 0) + $tExtraFee,
-    ], $tPayRows);
-    $t['total_monthly_rent'] = $tBillingState['monthly_rate'];
-    $t['next_due_date'] = $tBillingState['next_due_date'];
-    $t['next_due_date_formatted'] = $tBillingState['next_due_display'];
-    $t['advance_credit'] = $tBillingState['advance_credit'];
-    $t['advance_credit_formatted'] = $tBillingState['advance_credit_formatted'];
-    $t['is_credit_balance'] = $tBillingState['is_credit_balance'];
-    $t['months_covered_by_credit'] = $tBillingState['months_covered_by_credit'];
-    $t['covered_until_display'] = $tBillingState['covered_until_display'];
-    $t['is_paid_and_advanced'] = $tBillingState['is_paid_and_advanced'];
+    $summary = TenantService::buildDirectoryBillingSummary($pdo, $t);
+    $t['settlement'] = $summary['settlement'];
+    $t['is_paid_up'] = $summary['is_paid_up'];
+    $t['overdue_days'] = $summary['overdue_days'];
+    $t['additional_fee'] = $summary['additional_fee'];
+    $t['total_monthly_rent'] = $summary['monthly_rate'];
+    $t['monthly_rate'] = $summary['monthly_rate'];
+    $t['monthly_rate_formatted'] = $summary['monthly_rate_formatted'];
+    $t['total_paid'] = $summary['total_paid'];
+    $t['total_paid_formatted'] = $summary['total_paid_formatted'];
+    $t['actual_owed'] = $summary['actual_owed'];
+    $t['current_balance'] = $summary['current_balance'];
+    $t['current_balance_formatted'] = $summary['current_balance_formatted'];
+    $t['payment_status'] = $summary['payment_status'];
+    $t['standing_label'] = $summary['standing_label'];
+    $t['standing_tone'] = $summary['standing_tone'];
+    $t['deposit_amount'] = $summary['deposit_amount'];
+    $t['deposit_status'] = $summary['deposit_status'];
+    $t['deposit_status_label'] = $summary['deposit_status_label'];
+    $t['last_paid_date'] = $summary['last_paid_date'];
+    $t['last_paid_date_formatted'] = $summary['last_paid_date_formatted'];
+    $t['latest_receipt_filename'] = $summary['latest_receipt_filename'];
+    $t['next_due_date'] = $summary['next_due_date'];
+    $t['next_due_date_formatted'] = $summary['next_due_date_formatted'];
+    $t['advance_credit'] = $summary['advance_credit'];
+    $t['advance_credit_formatted'] = $summary['advance_credit_formatted'];
+    $t['is_credit_balance'] = $summary['is_credit_balance'];
+    $t['months_covered_by_credit'] = $summary['months_covered_by_credit'];
+    $t['covered_until_display'] = $summary['covered_until_display'];
+    $t['is_paid_and_advanced'] = $summary['is_paid_and_advanced'];
 
     $rawVStatus = strtolower(trim((string)($t['verification_status'] ?? 'unverified')));
     $t['is_verified'] = (filter_var($t['is_verified'] ?? false, FILTER_VALIDATE_BOOLEAN) && $rawVStatus === 'verified') ? 1 : 0;
@@ -251,14 +249,15 @@ unset($uItem);
 
 // Fetch Maintenance Tickets (deduplicated)
 $tickets = $pdo->query("
-    SELECT DISTINCT mt.*, u.name AS tenant_name, u.email AS tenant_email, u.phone AS tenant_phone, un.unit_number
+    SELECT DISTINCT mt.*, u.name AS tenant_name, u.email AS tenant_email, u.phone AS tenant_phone, u.profile_picture AS tenant_profile_picture, un.unit_number
     FROM maintenance_tickets mt
     JOIN users u ON mt.tenant_id = u.id
-    JOIN units un ON mt.unit_id = un.id
+    LEFT JOIN units un ON COALESCE(mt.unit_id, u.unit_id) = un.id
     ORDER BY mt.created_at DESC, mt.id DESC
 ")->fetchAll();
 
 foreach ($tickets as &$tk) {
+    $tk['tenant_avatar_url'] = TenantService::resolveAvatarUrl($tk['tenant_profile_picture'] ?? null);
     $st = strtolower((string)$tk['status']);
     if ($st === 'open' || $st === 'pending') {
         $tk['status'] = 'Pending';
@@ -285,20 +284,28 @@ $tenantReports = $pdo->query("
     LEFT JOIN users rv ON tr.reviewed_by = rv.id
     ORDER BY tr.created_at DESC
 ")->fetchAll();
+foreach ($tenantReports as &$trRow) {
+    $trRow['tenant_avatar_url'] = TenantService::resolveAvatarUrl($trRow['tenant_profile_picture'] ?? null);
+}
+unset($trRow);
 $pendingReports = array_values(array_filter($tenantReports, fn($r) => ($r['status'] ?? 'Pending') === 'Pending'));
 $reviewedReports = array_values(array_filter($tenantReports, fn($r) => ($r['status'] ?? 'Pending') !== 'Pending'));
 
 // Fetch Payments Ledger & Pending Reviews (Strictly active, non-archived tenants, deduplicated)
 $payments = $pdo->query("
-    SELECT DISTINCT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, u.rental_status, un.unit_number
+    SELECT DISTINCT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, u.rental_status, u.profile_picture AS tenant_profile_picture, un.unit_number
     FROM payments p
     JOIN users u ON p.tenant_id = u.id
-    JOIN units un ON p.unit_id = un.id
+    LEFT JOIN units un ON COALESCE(p.unit_id, u.unit_id) = un.id
     WHERE (u.is_archived = FALSE OR u.is_archived IS NULL)
       AND u.is_active = TRUE
       AND u.deleted_at IS NULL
     ORDER BY p.id DESC
 ")->fetchAll();
+foreach ($payments as &$payRow) {
+    $payRow['tenant_avatar_url'] = TenantService::resolveAvatarUrl($payRow['tenant_profile_picture'] ?? null);
+}
+unset($payRow);
 
 // Collect distinct billing years from database payment records for filtering
 $availablePaymentYears = [];
@@ -349,12 +356,23 @@ $initCollectionRate = $initTotalBilled > 0 ? round(min(100.0, ($initRentCollecte
 
 $occupiedUnitsCount = count(array_filter($unitsWithTenants, fn($u) => count($u['tenants']) > 0));
 $availableUnitsCount = max(0, count($units) - $occupiedUnitsCount);
+
+// Synchronize settled moved-out tenants automatically before rendering Archived Tenants lists
+$unsettledMovedOutList = [];
+try {
+    $unsettledMovedOutList = TenantService::getMovedOutUnsettledTenants($pdo);
+} catch (Throwable $unsettledEx) {
+    error_log("Failed to load unsettled moved-out tenants list: " . $unsettledEx->getMessage());
+}
+
 $archivedTenantsCount = (int)$pdo->query("
     SELECT COUNT(DISTINCT id) FROM users
     WHERE role = 'tenant' AND (is_archived = TRUE OR deleted_at IS NOT NULL)
 ")->fetchColumn();
+$unsettledMovedOutCount = count($unsettledMovedOutList);
+$totalArchivedTabCount = $archivedTenantsCount + $unsettledMovedOutCount;
 
-// Fetch archived tenant records for initial table rendering
+// Fetch fully settled archived tenant records for initial table rendering
 $archivedTenantsList = [];
 try {
     $archivedTenantsStmt = $pdo->query("
@@ -400,7 +418,7 @@ try {
 
   <!-- Claymorphism Base & Owner Warm Cream/Gold Design System -->
   <link rel="stylesheet" href="assets/css/claymorphism.css?v=20261130d">
-  <link rel="stylesheet" href="assets/css/admin_theme.css?v=20261130e">
+  <link rel="stylesheet" href="assets/css/admin_theme.css?v=20261202a">
 
   <!-- Icons, Charts & Shared Sidebar Controller -->
   <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
@@ -1236,6 +1254,9 @@ try {
     #addTenantModal .resident-reg-rect-input:focus {
       border-color: #7c521b;
       box-shadow: 0 0 0 3px rgba(150, 97, 28, 0.18), 0 2px 5px rgba(0, 0, 0, 0.12);
+    }
+    #addTenantModal select.resident-reg-rect-input {
+      cursor: pointer;
     }
     #addTenantModal .resident-reg-num-input {
       text-align: center;
@@ -2913,7 +2934,7 @@ try {
                     aria-controls="directoryArchivedView"
                     onclick="switchDirectoryTab('archived')">
               <span>Archived Tenants</span>
-              <span id="directoryArchivedCountBadge" class="folder-tab-count"><?= $archivedTenantsCount ?></span>
+              <span id="directoryArchivedCountBadge" class="folder-tab-count"><?= (int)$totalArchivedTabCount ?></span>
             </button>
           </div>
 
@@ -3029,29 +3050,35 @@ try {
                       <div class="unit-dir-divider"></div>
                     <?php endif; ?>
 
-                    <div class="unit-dir-footer" <?= $isOccupied ? 'style="justify-content: space-between; gap: 8px; flex-wrap: wrap;"' : '' ?>>
+                    <div class="unit-dir-footer">
                       <?php if ($isOccupied): ?>
                         <?php
-                          $primaryAdvanceMonths = (int)($primaryTenant['months_covered_by_credit'] ?? 0);
-                          $primaryCoveredUntil = trim((string)($primaryTenant['covered_until_display'] ?? ''));
+                          $standingLabel = trim((string)($primaryTenant['standing_label'] ?? ''));
+                          $standingTone = trim((string)($primaryTenant['standing_tone'] ?? ''));
+                          if ($standingLabel === '') {
+                            $primaryAdvanceMonths = (int)($primaryTenant['months_covered_by_credit'] ?? 0);
+                            $primaryCoveredUntil = trim((string)($primaryTenant['covered_until_display'] ?? ''));
+                            if (!$isPaidUp && $unitOverdueDays > 0) {
+                              $standingLabel = 'Overdue (' . $unitOverdueDays . ' ' . ($unitOverdueDays === 1 ? 'day' : 'days') . ' late)';
+                              $standingTone = 'danger';
+                            } elseif (!$isPaidUp) {
+                              $standingLabel = 'Unpaid Balance';
+                              $standingTone = 'warning';
+                            } elseif ($primaryAdvanceMonths > 0) {
+                              $standingLabel = $primaryCoveredUntil !== '' ? ('Paid until ' . $primaryCoveredUntil) : 'Paid in Advance';
+                              $standingTone = 'success';
+                            } else {
+                              $standingLabel = 'Up to Date';
+                              $standingTone = 'success';
+                            }
+                          }
+                          $standingToneClass = match ($standingTone) {
+                            'danger' => 'unit-dir-standing-pill--danger',
+                            'warning' => 'unit-dir-standing-pill--warning',
+                            default => 'unit-dir-standing-pill--success',
+                          };
                         ?>
-                        <?php if (!$isPaidUp && $unitOverdueDays > 0): ?>
-                          <span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">
-                            Overdue (<?= $unitOverdueDays ?> <?= $unitOverdueDays === 1 ? 'day' : 'days' ?> late)
-                          </span>
-                        <?php elseif ($primaryAdvanceMonths > 0): ?>
-                          <span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">
-                            Paid in Advance<?= $primaryCoveredUntil !== '' ? ' (' . htmlspecialchars($primaryCoveredUntil) . ')' : '' ?>
-                          </span>
-                        <?php elseif ($isPaidUp): ?>
-                          <span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">
-                            Paid On Time
-                          </span>
-                        <?php else: ?>
-                          <span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">
-                            Up to Date
-                          </span>
-                        <?php endif; ?>
+                        <span class="unit-dir-standing-pill <?= $standingToneClass ?>" title="<?= htmlspecialchars($standingLabel) ?>"><?= htmlspecialchars($standingLabel) ?></span>
                       <?php endif; ?>
                       <span class="unit-dir-status-pill <?= $pillClass ?>" id="unit-folder-badge-<?= $uId ?>"><?= $pillText ?></span>
                     </div>
@@ -3060,15 +3087,16 @@ try {
               </div>
             </div> <!-- /#directoryActiveView -->
 
-            <!-- 2. ARCHIVED TENANTS VIEW (Integrated inside persistent folder container) -->
+            <!-- 2. ARCHIVED TENANTS VIEW (Split: Moved-Out Unsettled vs Fully Settled Archived) -->
             <div id="directoryArchivedView" role="tabpanel" aria-labelledby="btnTabArchivedDirectory" style="display: none;">
               <!-- Beige Container Box with Rounded Corners, Thin Dark Brown Border, and Drop Shadow -->
               <div class="archived-tenants-beige-container">
                 <div class="archived-header-bar">
                   <div class="archived-title-row">
                     <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-                      <h2 style="font-size: 20px; font-weight: 800; color: #1f170f; margin: 0; font-family: 'Playfair Display', Georgia, serif;">Archived Tenant Accounts</h2>
-                      <span id="archivedTenantCountBadge" class="clay-badge" style="font-size: 12px; padding: 4px 12px; background: #fdf6ea; color: #56380E; border: 1.2px solid #2b2116; font-weight: 700; border-radius: 9999px;"><?= (int)$archivedTenantsCount ?> Archived Record<?= (int)$archivedTenantsCount === 1 ? '' : 's' ?></span>
+                      <h2 style="font-size: 20px; font-weight: 800; color: #1f170f; margin: 0; font-family: 'Playfair Display', Georgia, serif;">Archived &amp; Moved-Out Accounts</h2>
+                      <span id="unsettledMovedOutCountBadge" class="clay-badge" style="font-size: 12px; padding: 4px 12px; background: #fef3c7; color: #92400e; border: 1.2px solid #92400e; font-weight: 800; border-radius: 9999px;"><?= (int)$unsettledMovedOutCount ?> Unsettled Moved-Out</span>
+                      <span id="archivedTenantCountBadge" class="clay-badge" style="font-size: 12px; padding: 4px 12px; background: #dcfce7; color: #166534; border: 1.2px solid #166534; font-weight: 800; border-radius: 9999px;"><?= (int)$archivedTenantsCount ?> Settled Archived</span>
                     </div>
                   </div>
                   <div class="archived-toolbar" id="archivedTenantsToolbar">
@@ -3099,6 +3127,93 @@ try {
                   </div>
                 </div>
 
+                <!-- SECTION 1: MOVED-OUT TENANTS WITH UNSETTLED BILLS -->
+                <div id="unsettledMovedOutSection" style="margin-bottom: 8px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+                    <div>
+                      <h3 style="margin: 0; font-size: 15.5px; font-weight: 800; color: #7c2d12; display: flex; align-items: center; gap: 8px;">
+                        <i data-lucide="clock-alert" class="w-4 h-4" aria-hidden="true"></i>
+                        <span>Moved-Out — Unsettled Balances</span>
+                      </h3>
+                      <p style="margin: 2px 0 0; font-size: 12px; color: #5c462d; font-weight: 600;">
+                        Former occupants with unpaid bills or payments waiting for approval. Automatically moves to Archived once settled.
+                      </p>
+                    </div>
+                  </div>
+                  <div class="archived-table-wrapper" style="border-color: #9a3412;">
+                    <div class="w-full rc-archived-scroll-wrap">
+                      <table class="w-full table-fixed rc-archived-table" style="border-collapse: collapse; text-align: left; font-size: 13.5px;">
+                        <thead>
+                          <tr style="border-bottom: 1.5px solid #9a3412; color: #431407; font-weight: 700; background: #fef3c7;">
+                            <th class="w-[34%]" style="padding: 13px 16px;">Tenant Name</th>
+                            <th class="w-[18%]" style="padding: 13px 14px;">Date of Move-Out</th>
+                            <th class="w-[26%]" style="padding: 13px 14px;">Due Date / Days Overdue</th>
+                            <th class="w-[22%]" style="padding: 13px 14px;">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody id="unsettledMovedOutTableBody">
+                          <?php if (empty($unsettledMovedOutList)): ?>
+                            <tr>
+                              <td colspan="4" style="text-align: center; padding: 26px 14px; color: #6b563c; font-size: 13px;">
+                                <strong>No moved-out tenants with unsettled balances.</strong>
+                              </td>
+                            </tr>
+                          <?php else: ?>
+                            <?php foreach ($unsettledMovedOutList as $uRow):
+                              $uName = htmlspecialchars((string)($uRow['name'] ?? ''), ENT_QUOTES, 'UTF-8');
+                              $uUnit = htmlspecialchars((string)($uRow['archived_unit_number'] ?? 'Unit N/A'), ENT_QUOTES, 'UTF-8');
+                              $uMoveOut = htmlspecialchars((string)($uRow['formatted_move_out'] ?? 'Not set'), ENT_QUOTES, 'UTF-8');
+                              $uDueDisplay = htmlspecialchars((string)($uRow['due_overdue_display'] ?? '0 days'), ENT_QUOTES, 'UTF-8');
+                              $uDaysOv = (int)($uRow['days_overdue'] ?? 0);
+                              $uStatusLabel = htmlspecialchars((string)($uRow['unsettled_status_label'] ?? 'Not Paid Yet'), ENT_QUOTES, 'UTF-8');
+                              $uIsWait = ($uRow['unsettled_status_type'] ?? '') === 'waiting_approval';
+                              $uPillStyle = $uIsWait
+                                ? 'background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.45);'
+                                : 'background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.4);';
+                            ?>
+                              <tr class="cursor-pointer hover:bg-[#FEF3C7]/45 transition-colors archived-tenant-row"
+                                  onclick="openArchivedModal(<?= (int)$uRow['id'] ?>)"
+                                  title="Click to inspect unsettled bills, payments, and tenant details"
+                                  style="border-bottom: 1px solid rgba(181, 143, 83, 0.25);">
+                                <td style="padding: 13px 16px; font-weight: 700; color: #0f172a;">
+                                  <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                                    <?= renderOwnerTenantAvatarHtml((string)($uRow['name'] ?? 'Tenant'), $uRow['avatar_url'] ?? null, $uRow['profile_picture'] ?? null, 34) ?>
+                                    <div style="min-width: 0;">
+                                      <div class="truncate" title="<?= $uName ?>"><?= $uName ?></div>
+                                      <span class="clay-badge" style="margin-top: 2px; background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 10.5px; padding: 1px 7px;"><?= $uUnit ?></span>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td style="padding: 13px 14px; color: #7c2d12; font-weight: 700; font-size: 13px;"><?= $uMoveOut ?></td>
+                                <td style="padding: 13px 14px; font-size: 12.5px; font-weight: 700; color: <?= $uDaysOv > 0 ? '#b91c1c' : '#475569' ?>;"><?= $uDueDisplay ?></td>
+                                <td style="padding: 13px 14px;">
+                                  <span class="clay-badge" style="<?= $uPillStyle ?> font-weight: 800; font-size: 11.5px; padding: 4px 10px; border-radius: 9999px; display: inline-block;">
+                                    <?= $uStatusLabel ?>
+                                  </span>
+                                </td>
+                              </tr>
+                            <?php endforeach; ?>
+                          <?php endif; ?>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- CLEAN VISUAL DIVIDER BETWEEN UNSETTLED MOVED-OUT AND FULLY SETTLED ARCHIVED -->
+                <div style="border-top: 2px dashed rgba(139, 98, 43, 0.4); margin: 24px 0 20px;"></div>
+
+                <!-- SECTION 2: ARCHIVED TENANTS (FULLY SETTLED) -->
+                <div style="margin-bottom: 10px;">
+                  <h3 style="margin: 0; font-size: 15.5px; font-weight: 800; color: #166534; display: flex; align-items: center; gap: 8px;">
+                    <i data-lucide="archive" class="w-4 h-4" aria-hidden="true"></i>
+                    <span>Archived Tenants (Fully Settled)</span>
+                  </h3>
+                  <p style="margin: 2px 0 0; font-size: 12px; color: #5c462d; font-weight: 600;">
+                    Moved-out residents with ₱0.00 remaining balance and complete archived history.
+                  </p>
+                </div>
+
                 <!-- Archived Tenants Table Card (Fluid Desktop, Stacked Mobile Cards) -->
                 <div class="archived-table-wrapper">
                   <div class="w-full rc-archived-scroll-wrap">
@@ -3118,8 +3233,8 @@ try {
                           <tr>
                             <td colspan="6" style="text-align: center; padding: 42px 14px; color: var(--text-muted); font-size: 13.5px;">
                               <div style="margin-bottom: 8px; display: flex; justify-content: center; color: #94a3b8;"><i data-lucide="folder-open" class="w-7 h-7"></i></div>
-                              <strong>No archived tenant accounts found.</strong>
-                              <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">Moved-out and settled tenant records will appear here with full historical logs.</div>
+                              <strong>No settled archived tenant accounts found.</strong>
+                              <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">Moved-out and fully settled tenant records will appear here with full historical logs.</div>
                             </td>
                           </tr>
                         <?php else: ?>
@@ -3132,7 +3247,6 @@ try {
                             $rowMoveOut = htmlspecialchars(!empty($row['move_out_date']) ? date('M j, Y', strtotime($row['move_out_date'])) : (!empty($row['deleted_at']) ? date('M j, Y', strtotime($row['deleted_at'])) : 'Not set'), ENT_QUOTES, 'UTF-8');
                             $rowMoveOutRaw = !empty($row['move_out_date']) ? $row['move_out_date'] : ($row['deleted_at'] ?? '');
                             $rowAvatar = htmlspecialchars($row['avatar_url'] ?? '', ENT_QUOTES, 'UTF-8');
-                            $initial = strtoupper(mb_substr($row['name'] ?: 'T', 0, 1, 'UTF-8'));
                           ?>
                             <tr id="archived-row-<?= (int)$row['tenant_id'] ?>"
                                 class="cursor-pointer hover:bg-[#E8D8B0]/50 transition-colors archived-tenant-row"
@@ -3150,12 +3264,7 @@ try {
                                 style="border-bottom: 1px solid rgba(166, 180, 204, 0.25);">
                               <td style="padding: 14px 16px; font-weight: 700; color: #0f172a;">
                                 <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
-                                  <?php if (!empty($row['avatar_url'])): ?>
-                                    <img src="<?= $rowAvatar ?>" alt="<?= $rowName ?>" style="width: 34px; height: 34px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0;" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';">
-                                    <div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: none; align-items: center; justify-content: center; flex-shrink: 0;"><?= $initial ?></div>
-                                  <?php else: ?>
-                                    <div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;"><?= $initial ?></div>
-                                  <?php endif; ?>
+                                  <?= renderOwnerTenantAvatarHtml((string)($row['name'] ?? 'Tenant'), $row['avatar_url'] ?? null, $row['profile_picture'] ?? null, 34) ?>
                                   <span class="truncate" title="<?= $rowName ?>"><?= $rowName ?></span>
                                 </div>
                               </td>
@@ -3400,7 +3509,12 @@ try {
                           onclick="openTicketDetailsModal(<?= htmlspecialchars(json_encode($tk), ENT_QUOTES, 'UTF-8') ?>)"
                           title="Click to view maintenance ticket details">
                         <td style="padding: 14px 16px; font-weight: 700; color: #56380E; white-space: nowrap;">#MT-<?= str_pad((string)$tk['id'], 4, '0', STR_PAD_LEFT) ?></td>
-                        <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;"><?= htmlspecialchars($tk['tenant_name']) ?></td>
+                        <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;">
+                          <div style="display: flex; align-items: center; gap: 9px;">
+                            <?= renderOwnerTenantAvatarHtml((string)($tk['tenant_name'] ?? 'Tenant'), $tk['tenant_avatar_url'] ?? null, $tk['tenant_profile_picture'] ?? null, 30) ?>
+                            <span><?= htmlspecialchars($tk['tenant_name']) ?></span>
+                          </div>
+                        </td>
                         <td style="padding: 14px 16px; white-space: nowrap;">
                           <span class="clay-badge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 11px;">
                             <?= htmlspecialchars($tk['unit_number'] ?? ('Unit ' . $tk['unit_id'])) ?>
@@ -3771,9 +3885,7 @@ try {
                           title="Click to inspect payment proof and Approve or Reject">
                         <td style="font-weight: 600; color: #0f172a; min-width: 150px;">
                           <div style="display: flex; align-items: center; gap: 8px;">
-                            <div style="width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #B58F53, #56380E); color: #fffdf8; font-weight: 800; font-size: 12px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-                              <?= strtoupper(substr((string)($pending['tenant_name'] ?? 'T'), 0, 1)) ?>
-                            </div>
+                            <?= renderOwnerTenantAvatarHtml((string)($pending['tenant_name'] ?? 'Tenant'), $pending['tenant_avatar_url'] ?? null, $pending['tenant_profile_picture'] ?? null, 30) ?>
                             <span style="line-height: 1.3; word-break: break-word;"><?= htmlspecialchars((string)($pending['tenant_name'] ?? '')) ?></span>
                           </div>
                         </td>
@@ -3993,7 +4105,10 @@ try {
                           <?= htmlspecialchars($pmRefDisplay) ?>
                         </td>
                         <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;">
-                          <?= htmlspecialchars($pm['tenant_name'] ?? '-') ?>
+                          <div style="display: flex; align-items: center; gap: 9px;">
+                            <?= renderOwnerTenantAvatarHtml((string)($pm['tenant_name'] ?? 'Tenant'), $pm['tenant_avatar_url'] ?? null, $pm['tenant_profile_picture'] ?? null, 30) ?>
+                            <span><?= htmlspecialchars($pm['tenant_name'] ?? '-') ?></span>
+                          </div>
                         </td>
                         <td style="padding: 14px 16px; white-space: nowrap;">
                           <span class="clay-badge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 11px;">
@@ -4168,19 +4283,43 @@ try {
               </div>
 
               <form id="changePasswordForm">
+                <style>
+                  #paneChangePassword .rc-pwd-wrap { position: relative !important; width: 100% !important; max-width: 540px; display: flex !important; align-items: center !important; }
+                  #paneChangePassword .rc-pwd-wrap .tararent-settings-input { width: 100% !important; padding-right: 42px !important; box-sizing: border-box !important; margin: 0 !important; }
+                  #paneChangePassword .rc-pwd-eye { position: absolute !important; right: 12px !important; top: 50% !important; transform: translateY(-50%) !important; background: transparent !important; border: none !important; color: #5C4028 !important; cursor: pointer !important; padding: 4px !important; margin: 0 !important; display: inline-flex !important; align-items: center !important; justify-content: center !important; z-index: 2 !important; border-radius: 6px !important; line-height: 1 !important; transition: color 0.15s ease, background-color 0.15s ease !important; }
+                  #paneChangePassword .rc-pwd-eye:hover { color: #3E2723 !important; background: rgba(92, 64, 40, 0.12) !important; }
+                  #paneChangePassword .rc-pwd-eye i, #paneChangePassword .rc-pwd-eye svg { width: 18px !important; height: 18px !important; pointer-events: none !important; display: block !important; }
+                  #paneChangePassword .rc-pwd-rules { margin: 8px 0 0 0; padding: 8px 12px; border-radius: 10px; background: rgba(245, 238, 224, 0.72); border: 1px solid rgba(184, 155, 114, 0.35); display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 700; max-width: 540px; }
+                  #paneChangePassword .rc-pwd-rule-item { display: flex; align-items: center; gap: 6px; color: #7A6245; }
+                  #paneChangePassword .rc-pwd-rule-item.is-met { color: #047857; }
+                </style>
                 <div class="tararent-settings-form-group">
                   <label class="tararent-settings-form-label" for="profCurrentPass">Current Password<span class="req">*</span></label>
-                  <input type="password" id="profCurrentPass" class="tararent-settings-input" placeholder="" required autocomplete="current-password">
+                  <div class="rc-pwd-wrap">
+                    <input type="password" id="profCurrentPass" class="tararent-settings-input" style="padding-right: 42px;" placeholder="" required autocomplete="current-password">
+                    <button type="button" class="rc-pwd-eye" onclick="window.toggleAdminPwdVisibility('profCurrentPass', this, event)" aria-label="Show or hide current password" aria-pressed="false" title="Show Password"><i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i></button>
+                  </div>
                 </div>
 
                 <div class="tararent-settings-form-group">
                   <label class="tararent-settings-form-label" for="profNewPass">New Password<span class="req">*</span></label>
-                  <input type="password" id="profNewPass" class="tararent-settings-input" placeholder="" minlength="6" required autocomplete="new-password">
+                  <div class="rc-pwd-wrap">
+                    <input type="password" id="profNewPass" class="tararent-settings-input" style="padding-right: 42px;" placeholder="" minlength="8" required autocomplete="new-password">
+                    <button type="button" class="rc-pwd-eye" onclick="window.toggleAdminPwdVisibility('profNewPass', this, event)" aria-label="Show or hide new password" aria-pressed="false" title="Show Password"><i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i></button>
+                  </div>
+                  <div id="adminProfPwdRules" class="rc-pwd-rules">
+                    <div class="rc-pwd-rule-item" data-rule="length"><span class="rc-pwd-rule-dot">•</span><span>At least 8 characters</span></div>
+                    <div class="rc-pwd-rule-item" data-rule="number"><span class="rc-pwd-rule-dot">•</span><span>At least 1 number</span></div>
+                    <div class="rc-pwd-rule-item" data-rule="match"><span class="rc-pwd-rule-dot">•</span><span>Passwords match</span></div>
+                  </div>
                 </div>
 
                 <div class="tararent-settings-form-group">
                   <label class="tararent-settings-form-label" for="profConfirmPass">Confirm Password<span class="req">*</span></label>
-                  <input type="password" id="profConfirmPass" class="tararent-settings-input" placeholder="" minlength="6" required autocomplete="new-password">
+                  <div class="rc-pwd-wrap">
+                    <input type="password" id="profConfirmPass" class="tararent-settings-input" style="padding-right: 42px;" placeholder="" minlength="8" required autocomplete="new-password">
+                    <button type="button" class="rc-pwd-eye" onclick="window.toggleAdminPwdVisibility('profConfirmPass', this, event)" aria-label="Show or hide confirm password" aria-pressed="false" title="Show Password"><i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i></button>
+                  </div>
                 </div>
 
                 <div style="text-align: right; max-width: 540px; margin-top: 24px;">
@@ -4285,7 +4424,10 @@ try {
           </div>
           <div>
             <span style="color: var(--text-muted); font-size: 11px; font-weight: 700; text-transform: uppercase;">Tenant Name:</span>
-            <div id="pdTenantName" style="font-weight: 800; color: #0f172a; margin-top: 2px; font-size: 14px;">-</div>
+            <div style="display: flex; align-items: center; gap: 8px; margin-top: 3px;">
+              <div id="pdTenantAvatarSlot" style="flex-shrink: 0;"></div>
+              <div id="pdTenantName" style="font-weight: 800; color: #0f172a; font-size: 14px;">-</div>
+            </div>
           </div>
           <div>
             <span style="color: var(--text-muted); font-size: 11px; font-weight: 700; text-transform: uppercase;">Apartment Unit:</span>
@@ -4566,7 +4708,7 @@ try {
           </div>
           <div class="resident-reg-field">
             <label class="resident-reg-label" for="newPhone">Phone Number</label>
-            <input type="tel" id="newPhone" name="phone" class="resident-reg-pill-input" required>
+            <input type="tel" id="newPhone" name="phone" class="resident-reg-pill-input" inputmode="numeric" maxlength="11" pattern="[0-9]{11}" placeholder="09XXXXXXXXX" title="Contact number must be exactly 11 digits (numbers only)." oninput="this.setCustomValidity(''); this.value = this.value.replace(/[^0-9]/g, '').slice(0, 11);" required>
           </div>
         </div>
 
@@ -4640,12 +4782,27 @@ try {
           <div class="resident-reg-emergency-row">
             <div>
               <label class="resident-reg-sub-label" for="newEmergencyRel">Relationship</label>
-              <input type="text" id="newEmergencyRel" name="emergency_contact_relationship" class="resident-reg-rect-input" required>
+              <select id="newEmergencyRel" name="emergency_contact_relationship" class="resident-reg-rect-input" onchange="toggleNewEmergencyRelOther(this.value)" required>
+                <option value="">Select relationship...</option>
+                <option value="Mother">Mother</option>
+                <option value="Father">Father</option>
+                <option value="Spouse">Spouse</option>
+                <option value="Sibling">Sibling</option>
+                <option value="Child">Child</option>
+                <option value="Guardian">Guardian</option>
+                <option value="Relative">Relative</option>
+                <option value="Friend">Friend</option>
+                <option value="Others">Others</option>
+              </select>
             </div>
             <div>
               <label class="resident-reg-sub-label" for="newEmergencyPhone">Contact Information</label>
-              <input type="tel" id="newEmergencyPhone" name="emergency_contact_phone" class="resident-reg-rect-input" required>
+              <input type="tel" id="newEmergencyPhone" name="emergency_contact_phone" class="resident-reg-rect-input" inputmode="numeric" maxlength="11" pattern="[0-9]{11}" placeholder="09XXXXXXXXX" title="Contact number must be exactly 11 digits (numbers only)." oninput="this.setCustomValidity(''); this.value = this.value.replace(/[^0-9]/g, '').slice(0, 11);" required>
             </div>
+          </div>
+          <div id="newEmergencyRelOtherRow" style="display: none; margin-top: 10px;">
+            <label class="resident-reg-sub-label" for="newEmergencyRelOther">Specify Relationship</label>
+            <input type="text" id="newEmergencyRelOther" name="emergency_contact_relationship_other" class="resident-reg-rect-input" placeholder="Please specify relationship...">
           </div>
         </div>
 
@@ -4755,8 +4912,8 @@ try {
           <div style="font-size: 12.5px; font-weight: 800; color: #0f172a; margin-bottom: 10px; display: flex; align-items: center; gap: 6px;">
             <i data-lucide="user" class="w-4 h-4" aria-hidden="true"></i> Tenant &amp; Unit Information
           </div>
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 13px;">
-            <div><strong style="color: var(--text-muted);">Tenant Name:</strong> <span id="mdlTenantName" style="font-weight: 700; color: #0f172a;">-</span></div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 13px; align-items: center;">
+            <div style="display: flex; align-items: center; gap: 8px;"><strong style="color: var(--text-muted);">Tenant Name:</strong> <span id="mdlTicketTenantAvatarSlot" style="display: inline-flex; flex-shrink: 0;"></span> <span id="mdlTenantName" style="font-weight: 700; color: #0f172a;">-</span></div>
             <div><strong style="color: var(--text-muted);">Assigned Unit:</strong> <span class="clay-badge" id="mdlUnitBadge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 11.5px; padding: 2px 8px;">-</span></div>
             <div style="grid-column: 1 / -1;"><strong style="color: var(--text-muted);">Email Address:</strong> <span id="mdlTenantEmail" style="font-weight: 600; color: #334155;">-</span></div>
           </div>
@@ -5132,33 +5289,53 @@ try {
 
             <!-- Bottom Rows Grid -->
             <div class="td-billing-metrics-grid">
-              <!-- DUE DATE -->
+              <!-- MONTHLY RATE -->
+              <div>
+                <div class="td-metric-label">
+                  MONTHLY RATE:
+                </div>
+                <div id="tdModalMonthlyRate" class="td-metric-val">
+                  ₱3,000.00
+                </div>
+              </div>
+
+              <!-- CURRENT BALANCE -->
+              <div>
+                <div class="td-metric-label">
+                  CURRENT BALANCE:
+                </div>
+                <div id="tdModalTotalAmount" class="td-metric-val td-metric-val-total">
+                  ₱0.00
+                </div>
+              </div>
+
+              <!-- TOTAL PAID (VERIFIED) -->
+              <div>
+                <div class="td-metric-label">
+                  TOTAL PAID:
+                </div>
+                <div id="tdModalTotalPaid" class="td-metric-val">
+                  ₱0.00
+                </div>
+              </div>
+
+              <!-- NEXT DUE DATE -->
               <div>
                 <div class="td-metric-label td-label-due">
-                  DUE DATE:
+                  NEXT DUE DATE:
                 </div>
                 <div id="tdModalDueDate" class="td-metric-val">
-                  08/11/26
+                  --/--/--
                 </div>
               </div>
 
               <!-- PAID ON -->
               <div>
                 <div class="td-metric-label">
-                  PAID ON:
+                  LAST PAID ON:
                 </div>
                 <div id="tdModalPaidOnDate" class="td-metric-val">
-                  08/11/26
-                </div>
-              </div>
-
-              <!-- TOTAL AMOUNT -->
-              <div>
-                <div class="td-metric-label">
-                  TOTAL AMOUNT:
-                </div>
-                <div id="tdModalTotalAmount" class="td-metric-val td-metric-val-total">
-                  PHP 3,000.00
+                  --/--/--
                 </div>
               </div>
 
@@ -5172,7 +5349,7 @@ try {
                      class="td-btn-view-receipt"
                      title="View Proof of Payment Photo">
                   <i data-lucide="eye" style="width: 14px; height: 14px; color: #1E160E;" aria-hidden="true"></i>
-                  <span>VIEW PHOTO</span>
+                  <span id="tdModalReceiptBtnLabel">VIEW PHOTO</span>
                 </div>
               </div>
             </div>
@@ -5360,7 +5537,7 @@ try {
                 <div class="flex items-center gap-2 flex-wrap mb-1">
                   <h4 id="archivedModalTenantName" class="text-lg font-black text-[#4A3728] truncate">Tenant Name</h4>
                   <span id="archivedModalUsernameBadge" class="px-2 py-0.5 text-xs font-bold rounded-md bg-[#E8D8B0] text-[#4A3728] border border-[#B89B72]">@RC001</span>
-                  <span class="px-2 py-0.5 text-[11px] font-bold rounded-full bg-[#DE7C5A]/20 text-[#8A3816] border border-[#DE7C5A]/40 uppercase tracking-wide">Archived</span>
+                  <span id="archivedModalStatusBadge" class="px-2 py-0.5 text-[11px] font-bold rounded-full bg-[#DE7C5A]/20 text-[#8A3816] border border-[#DE7C5A]/40 uppercase tracking-wide">Archived</span>
                 </div>
                 <div class="flex items-center gap-2 text-xs text-[#4A3728]/80 flex-wrap">
                   <span>Assigned Unit:</span>
@@ -5698,7 +5875,7 @@ try {
       <form id="ownerDeleteConfirmForm" onsubmit="event.preventDefault(); executeVerifiedTenantDeletion();">
         <div class="form-group" style="margin-bottom: 12px;">
           <label class="form-label" for="ownerDeletePasswordInput">Owner Account Password <span class="req">*</span></label>
-          <div style="position: relative; display: flex; align-items: center;">
+          <div style="position: relative; width: 100%; display: flex; align-items: center;">
             <input type="password"
                    id="ownerDeletePasswordInput"
                    name="owner_password"
@@ -5706,15 +5883,15 @@ try {
                    placeholder="Enter your current owner password"
                    autocomplete="current-password"
                    required
-                   style="padding-right: 46px;"
+                   style="width: 100%; padding-right: 42px; box-sizing: border-box;"
                    oninput="clearOwnerDeletePasswordError()">
             <button type="button"
                     id="btnToggleOwnerDeletePass"
                     onclick="toggleOwnerDeletePasswordVisibility()"
                     aria-label="Show password"
-                    title="Show / Hide Password"
-                    style="position: absolute; right: 10px; background: transparent; border: none; color: #64748b; cursor: pointer; padding: 4px 6px; display: inline-flex; align-items: center;">
-              <i data-lucide="eye" class="w-4 h-4" aria-hidden="true"></i>
+                    title="Show Password"
+                    style="position: absolute; right: 12px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: #5C4028; cursor: pointer; padding: 4px; display: inline-flex; align-items: center; justify-content: center; z-index: 2;">
+              <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
             </button>
           </div>
         </div>
@@ -5822,7 +5999,7 @@ try {
         <label style="display: flex; align-items: flex-start; gap: 10px; background: #FFFDF8; border: 1.5px solid rgba(181, 143, 83, 0.4); border-radius: 12px; padding: 12px 14px; cursor: pointer; margin-bottom: 12px;">
           <input type="checkbox" id="moSettlementConfirmCheckbox" style="margin-top: 2px; width: 16px; height: 16px; accent-color: #B58F53; flex-shrink: 0;">
           <span style="font-size: 12.5px; color: #302313; font-weight: 600; line-height: 1.45;">
-            I confirm that the tenant is moving out on the selected date and I have checked whether all outstanding bills and pending payments have been fully settled.
+            I confirm that the tenant is moving out on the selected date
           </span>
         </label>
 
@@ -5832,10 +6009,10 @@ try {
             <span>Authorize Move-Out (Landlord Password) <span style="color: #b91c1c;">*</span></span>
             <span style="font-size: 11px; font-weight: 600; color: var(--text-muted);">Required for authorization</span>
           </label>
-          <div style="position: relative; display: flex; align-items: center;">
-            <input type="password" id="moOwnerPasswordInput" name="owner_password" class="clay-input" placeholder="Enter your Landlord account password" autocomplete="current-password" required style="padding-right: 46px; width: 100%;">
-            <button type="button" id="btnToggleMoOwnerPass" onclick="toggleMoPasswordVisibility()" aria-label="Show password" title="Show / Hide Password" style="position: absolute; right: 10px; background: transparent; border: none; color: #64748b; cursor: pointer; padding: 4px 6px; display: inline-flex; align-items: center;">
-              <i data-lucide="eye" class="w-4 h-4" aria-hidden="true"></i>
+          <div style="position: relative; width: 100%; display: flex; align-items: center;">
+            <input type="password" id="moOwnerPasswordInput" name="owner_password" class="clay-input" placeholder="Enter your Landlord account password" autocomplete="current-password" required style="padding-right: 42px; width: 100%; box-sizing: border-box;">
+            <button type="button" id="btnToggleMoOwnerPass" onclick="toggleMoPasswordVisibility()" aria-label="Show password" title="Show Password" style="position: absolute; right: 12px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: #5C4028; cursor: pointer; padding: 4px; display: inline-flex; align-items: center; justify-content: center; z-index: 2;">
+              <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
             </button>
           </div>
         </div>
@@ -6463,19 +6640,67 @@ try {
       }
     }
 
+    function toggleAdminPwdVisibility(inputId, btn, evt) {
+      if (evt) {
+        if (typeof evt.preventDefault === 'function') evt.preventDefault();
+        if (typeof evt.stopPropagation === 'function') evt.stopPropagation();
+      }
+      const input = document.getElementById(inputId);
+      if (!input) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      if (btn) {
+        btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+        btn.setAttribute('title', show ? 'Hide Password' : 'Show Password');
+        btn.innerHTML = `<i data-lucide="${show ? 'eye-off' : 'eye'}" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>`;
+        if (window.lucide && typeof window.lucide.createIcons === 'function') {
+          window.lucide.createIcons();
+        } else if (typeof window.refreshLucideIcons === 'function') {
+          window.refreshLucideIcons();
+        }
+      }
+    }
+    window.toggleAdminPwdVisibility = toggleAdminPwdVisibility;
+
+    function updateAdminPwdRuleChecklist() {
+      const newVal = (document.getElementById('profNewPass')?.value || '');
+      const confirmVal = (document.getElementById('profConfirmPass')?.value || '');
+      const container = document.getElementById('adminProfPwdRules');
+      if (!container) return;
+      const checks = {
+        length: newVal.length >= 8,
+        number: /[0-9]/.test(newVal),
+        match: newVal.length > 0 && newVal === confirmVal
+      };
+      Object.keys(checks).forEach((rule) => {
+        const item = container.querySelector(`[data-rule="${rule}"]`);
+        if (!item) return;
+        const met = checks[rule];
+        item.classList.toggle('is-met', met);
+        const dot = item.querySelector('.rc-pwd-rule-dot');
+        if (dot) dot.textContent = met ? '✓' : '•';
+      });
+    }
+
+    document.getElementById('profNewPass')?.addEventListener('input', updateAdminPwdRuleChecklist);
+    document.getElementById('profConfirmPass')?.addEventListener('input', updateAdminPwdRuleChecklist);
+
     document.getElementById('changePasswordForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const currentPassword = document.getElementById('profCurrentPass').value;
       const newPassword = document.getElementById('profNewPass').value;
       const confirmPassword = document.getElementById('profConfirmPass').value;
 
-      if (newPassword !== confirmPassword) {
-        showToast('New passwords do not match.', 'error');
+      if (!newPassword || newPassword.length < 8) {
+        showToast('Password must be at least 8 characters long.', 'error');
         return;
       }
-
-      if (newPassword.length < 6) {
-        showToast('Password must be at least 6 characters.', 'error');
+      if (!/[0-9]/.test(newPassword)) {
+        showToast('Password must contain at least 1 number.', 'error');
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        showToast('Passwords do not match.', 'error');
         return;
       }
 
@@ -6499,6 +6724,7 @@ try {
         if (res.ok && data.status === 'success') {
           showToast(data.message, 'success');
           document.getElementById('changePasswordForm').reset();
+          updateAdminPwdRuleChecklist();
           // Universal Contextual Routing: Stay on Profile -> Change Password tab
           setTimeout(() => {
             window.location.href = 'admin_dashboard.php?section=sectionProfile&tab=changePassword';
@@ -6510,7 +6736,7 @@ try {
         showToast('Network error updating password', 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Update Password';
+        btn.textContent = 'save password';
       }
     });
 
@@ -6528,14 +6754,17 @@ try {
 
     function resolveTenantAvatarSrc(t) {
       if (!t) return '';
-      const candidates = [t.avatar_url, t.profile_picture];
+      const candidates = [t.tenant_avatar_url, t.avatar_url, t.tenant_profile_picture, t.profile_picture];
       for (const candidate of candidates) {
         const raw = String(candidate || '').trim().replace(/\\/g, '/');
         if (!raw) continue;
-        if (/^(?:https?:\/\/|data:image\/)/i.test(raw)) {
+        if (/^(?:https?:\/\/|data:image\/)/i.test(raw) || raw.startsWith('api/media.php')) {
           return raw;
         }
-        const clean = raw.replace(/^\.?\//, '').replace(/^RentConnect\//i, '');
+        let clean = raw.replace(/^\.?\//, '').replace(/^RentConnect\//i, '');
+        if (clean.startsWith('api/media.php')) {
+          return clean;
+        }
         if (clean.startsWith('uploads/')) {
           return clean;
         }
@@ -6547,6 +6776,18 @@ try {
         }
       }
       return '';
+    }
+
+    function renderJsTenantAvatarHtml(obj, nameStr, sizePx = 28) {
+      const displayName = String(nameStr || (obj && (obj.tenant_name || obj.name)) || 'Tenant').trim() || 'Tenant';
+      const initial = displayName.charAt(0).toUpperCase() || 'T';
+      const src = resolveTenantAvatarSrc(obj);
+      const fontSize = Math.max(10, Math.round(sizePx * 0.4));
+      const fallbackStyle = `width: ${sizePx}px; height: ${sizePx}px; border-radius: 50%; background: linear-gradient(135deg, #B58F53, #56380E); color: #fffdf8; font-weight: 800; font-size: ${fontSize}px; align-items: center; justify-content: center; flex-shrink: 0;`;
+      if (src) {
+        return `<img src="${escapeHtml(src)}" alt="${escapeHtml(displayName)}" style="width: ${sizePx}px; height: ${sizePx}px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0; display: block;" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';"><span style="display: none; ${fallbackStyle}">${escapeHtml(initial)}</span>`;
+      }
+      return `<span style="display: flex; ${fallbackStyle}">${escapeHtml(initial)}</span>`;
     }
 
     const SERVER_MANILA_TODAY = <?= json_encode(TenantService::getManilaNow()->format('Y-m-d')) ?>;
@@ -6678,15 +6919,29 @@ try {
         const unitOverdueDays = isOccupied ? parseInt(u.overdue_days ?? (primary ? primary.overdue_days : 0) ?? 0, 10) || 0 : 0;
         const primaryAdvMonths = isOccupied && primary ? (parseInt(primary.months_covered_by_credit || 0, 10) || 0) : 0;
         const primaryCovUntil = isOccupied && primary && primary.covered_until_display ? String(primary.covered_until_display) : '';
+        let standingLabel = isOccupied && primary && primary.standing_label ? String(primary.standing_label) : '';
+        let standingTone = isOccupied && primary && primary.standing_tone ? String(primary.standing_tone) : '';
+        if (isOccupied && !standingLabel) {
+          if (!isPaidUp && unitOverdueDays > 0) {
+            standingLabel = `Overdue (${unitOverdueDays} ${unitOverdueDays === 1 ? 'day' : 'days'} late)`;
+            standingTone = 'danger';
+          } else if (!isPaidUp) {
+            standingLabel = 'Unpaid Balance';
+            standingTone = 'warning';
+          } else if (primaryAdvMonths > 0) {
+            standingLabel = primaryCovUntil ? `Paid until ${primaryCovUntil}` : 'Paid in Advance';
+            standingTone = 'success';
+          } else {
+            standingLabel = 'Up to Date';
+            standingTone = 'success';
+          }
+        }
+        const standingToneClass = standingTone === 'danger'
+          ? 'unit-dir-standing-pill--danger'
+          : (standingTone === 'warning' ? 'unit-dir-standing-pill--warning' : 'unit-dir-standing-pill--success');
         const standingPillHtml = !isOccupied
           ? ''
-          : (!isPaidUp && unitOverdueDays > 0
-            ? `<span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">Overdue (${unitOverdueDays} ${unitOverdueDays === 1 ? 'day' : 'days'} late)</span>`
-            : (primaryAdvMonths > 0
-              ? `<span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">Paid in Advance${primaryCovUntil ? ' (' + escapeHtml(primaryCovUntil) + ')' : ''}</span>`
-              : (isPaidUp
-                ? `<span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #DCFCE7; color: #166534; border: 1px solid rgba(22, 163, 74, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">Paid On Time</span>`
-                : `<span style="display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 9999px; background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.35); font-size: 11px; font-weight: 800; letter-spacing: 0.02em; white-space: nowrap;">Up to Date</span>`)));
+          : `<span class="unit-dir-standing-pill ${standingToneClass}" title="${escapeHtml(standingLabel)}">${escapeHtml(standingLabel)}</span>`;
         const cardClass = isOccupied ? 'unit-dir-card--occupied' : 'unit-dir-card--available';
         const pillClass = !isOccupied
           ? 'unit-dir-status-pill--available'
@@ -6732,7 +6987,7 @@ try {
               ` : ''}
             </div>
             ${isOccupied ? '<div class="unit-dir-divider"></div>' : ''}
-            <div class="unit-dir-footer" ${isOccupied ? 'style="justify-content: space-between; gap: 8px; flex-wrap: wrap;"' : ''}>
+            <div class="unit-dir-footer">
               ${standingPillHtml}
               <span class="unit-dir-status-pill ${pillClass}" id="unit-folder-badge-${uId}">${pillText}</span>
             </div>
@@ -6843,7 +7098,67 @@ try {
           cb.checked = false;
         }
       });
+      const relSelectEl = document.getElementById('newEmergencyRel');
+      toggleNewEmergencyRelOther(relSelectEl ? relSelectEl.value : '');
       updateRegistrationRentPreview();
+    }
+
+    function toggleNewEmergencyRelOther(val, shouldFocus = false) {
+      const otherRow = document.getElementById('newEmergencyRelOtherRow');
+      const otherInput = document.getElementById('newEmergencyRelOther');
+      if (!otherRow || !otherInput) return;
+      if (val === 'Others') {
+        otherRow.style.display = 'block';
+        otherInput.required = true;
+        if (shouldFocus) otherInput.focus();
+      } else {
+        otherRow.style.display = 'none';
+        otherInput.required = false;
+        otherInput.value = '';
+      }
+    }
+
+    function showTenantCreateInlineError(message, focusEl = null) {
+      const statusContainer = document.getElementById('tenantCreationStatus');
+      const loadingEl = document.getElementById('tenantCreationLoading');
+      const successEl = document.getElementById('tenantCreationSuccess');
+      const errorEl = document.getElementById('tenantCreationError');
+      const errorTextEl = document.getElementById('tenantCreationErrorText');
+
+      if (loadingEl) loadingEl.style.display = 'none';
+      if (successEl) successEl.style.display = 'none';
+      if (errorTextEl) errorTextEl.textContent = message;
+      if (errorEl) errorEl.style.display = 'flex';
+      if (statusContainer) {
+        statusContainer.style.display = 'block';
+        statusContainer.style.background = '#fef2f2';
+        statusContainer.style.border = '1px solid #fecaca';
+      }
+      showToast(message, 'error');
+      if (focusEl && typeof focusEl.focus === 'function') {
+        focusEl.focus();
+      }
+    }
+
+    ['newPhone', 'newEmergencyPhone'].forEach((fieldId) => {
+      const inputEl = document.getElementById(fieldId);
+      if (!inputEl) return;
+      inputEl.addEventListener('invalid', () => {
+        const cleaned = (inputEl.value || '').trim();
+        if (cleaned.length > 0 && !/^\d{11}$/.test(cleaned)) {
+          inputEl.setCustomValidity('Contact number must be exactly 11 digits (numbers only).');
+          showTenantCreateInlineError('Contact number must be exactly 11 digits (numbers only).', null);
+        } else {
+          inputEl.setCustomValidity('');
+        }
+      });
+    });
+
+    const createTenantFormResetHook = document.getElementById('createTenantForm');
+    if (createTenantFormResetHook) {
+      createTenantFormResetHook.addEventListener('reset', () => {
+        toggleNewEmergencyRelOther('');
+      });
     }
 
     // =========================================================================
@@ -7059,6 +7374,37 @@ try {
         return;
       }
 
+      const phoneInput = document.getElementById('newPhone');
+      const emergencyPhoneInput = document.getElementById('newEmergencyPhone');
+      const phoneVal = phoneInput ? phoneInput.value.replace(/[^0-9]/g, '').slice(0, 11) : '';
+      const emergencyPhoneVal = emergencyPhoneInput ? emergencyPhoneInput.value.replace(/[^0-9]/g, '').slice(0, 11) : '';
+      if (phoneInput && phoneInput.value !== phoneVal) phoneInput.value = phoneVal;
+      if (emergencyPhoneInput && emergencyPhoneInput.value !== emergencyPhoneVal) emergencyPhoneInput.value = emergencyPhoneVal;
+
+      if (!/^\d{11}$/.test(phoneVal)) {
+        showTenantCreateInlineError("Contact number must be exactly 11 digits (numbers only).", phoneInput);
+        return;
+      }
+      if (!/^\d{11}$/.test(emergencyPhoneVal)) {
+        showTenantCreateInlineError("Contact number must be exactly 11 digits (numbers only).", emergencyPhoneInput);
+        return;
+      }
+
+      const relSelectEl = document.getElementById('newEmergencyRel');
+      const relOtherEl = document.getElementById('newEmergencyRelOther');
+      const relSelectVal = relSelectEl ? relSelectEl.value.trim() : '';
+      const relOtherVal = relOtherEl ? relOtherEl.value.trim() : '';
+      const emergencyRelVal = relSelectVal === 'Others' ? relOtherVal : relSelectVal;
+      if (!emergencyRelVal) {
+        showTenantCreateInlineError(
+          relSelectVal === 'Others'
+            ? "Please specify the emergency contact relationship."
+            : "Please select an emergency contact relationship.",
+          relSelectVal === 'Others' ? relOtherEl : relSelectEl
+        );
+        return;
+      }
+
       // 1. Immediately disable buttons and display loading animation
       isSubmittingTenant = true;
       const submitBtn = document.getElementById('btnSubmitCreateTenant');
@@ -7126,10 +7472,10 @@ try {
         move_in_date: moveInVal,
         birthday: document.getElementById('newBirthday').value,
         email: document.getElementById('newEmail').value.trim(),
-        phone: document.getElementById('newPhone').value.trim(),
+        phone: phoneVal,
         emergency_contact_name: document.getElementById('newEmergencyName').value.trim(),
-        emergency_contact_relationship: document.getElementById('newEmergencyRel').value.trim(),
-        emergency_contact_phone: document.getElementById('newEmergencyPhone').value.trim(),
+        emergency_contact_relationship: emergencyRelVal,
+        emergency_contact_phone: emergencyPhoneVal,
         total_occupants: parseInt(document.getElementById('newTotalOccupants').value, 10) || 1,
         adults_count: parseInt(document.getElementById('newAdultsCount').value, 10) || 1,
         kids_count: parseInt(document.getElementById('newKidsCount').value, 10) || 0,
@@ -7783,77 +8129,155 @@ try {
         }
       }
 
-      // 4. Billing Information (Initial Fallbacks)
+      // 4. Billing Information (Unified with Tenant Portal Payment Summary)
       const baseRent = parseFloat(t.monthly_rent || (unitObj ? unitObj.monthly_rent : 3000)) || 3000;
       const depLabel = document.getElementById('tdModalDepositLabel');
-      if (depLabel) depLabel.textContent = `DEPOSIT: PHP ${Math.round(baseRent)}`;
-
       const depBadge = document.getElementById('tdModalDepositStatusBadge');
-      if (depBadge) {
-        depBadge.textContent = 'DONE';
-        depBadge.className = 'td-badge-pill td-badge-success';
-        depBadge.style.backgroundColor = '';
-        depBadge.style.color = '';
-      }
-
       const payBadge = document.getElementById('tdModalPaymentStatusBadge');
-      if (payBadge) {
-        payBadge.textContent = (t.is_paid_up ? 'PAID' : 'PENDING');
-        payBadge.className = t.is_paid_up ? 'td-badge-pill td-badge-success' : 'td-badge-pill td-badge-warning';
-        payBadge.style.backgroundColor = '';
-        payBadge.style.color = '';
-      }
-
       const advRow = document.getElementById('tdModalAdvanceCreditRow');
       const advBadge = document.getElementById('tdModalAdvanceCreditBadge');
-      const syncAdvanceCreditDisplay = (creditVal, creditFmt, covMonths, covUntil) => {
-        if (!advRow || !advBadge) return;
-        const amt = parseFloat(creditVal || 0) || 0;
-        const mos = parseInt(covMonths || 0, 10) || 0;
-        if (amt > 0.01) {
-          const suffix = mos > 0
-            ? ` (${mos} mo${mos === 1 ? '' : 's'}${covUntil ? ' · until ' + covUntil : ''})`
-            : '';
-          advBadge.textContent = `${creditFmt || ('+₱' + amt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}${suffix}`;
-          advRow.style.display = 'flex';
-        } else {
-          advRow.style.display = 'none';
-        }
-      };
-      syncAdvanceCreditDisplay(t.advance_credit, t.advance_credit_formatted, t.months_covered_by_credit, t.covered_until_display);
-
       const lateStandingBadge = document.getElementById('tdModalLateStatusBadge');
-      const syncTenantLateStandingBadge = (isSettled, overdueDaysVal, covMonths = 0, covUntil = '') => {
-        if (!lateStandingBadge) return;
-        lateStandingBadge.style.backgroundColor = '';
-        lateStandingBadge.style.color = '';
-        const days = parseInt(overdueDaysVal || 0, 10) || 0;
-        const mos = parseInt(covMonths || 0, 10) || 0;
-        if (!isSettled && days > 0) {
-          lateStandingBadge.textContent = `OVERDUE (${days} ${days === 1 ? 'DAY' : 'DAYS'} LATE)`;
-          lateStandingBadge.className = 'td-badge-pill td-badge-danger';
-        } else if (mos > 0) {
-          lateStandingBadge.textContent = covUntil ? `PAID IN ADVANCE (${covUntil.toUpperCase()})` : 'PAID IN ADVANCE';
-          lateStandingBadge.className = 'td-badge-pill td-badge-success';
-        } else if (isSettled) {
-          lateStandingBadge.textContent = 'PAID ON TIME';
-          lateStandingBadge.className = 'td-badge-pill td-badge-success';
-        } else {
-          lateStandingBadge.textContent = 'UP TO DATE';
-          lateStandingBadge.className = 'td-badge-pill td-badge-warning';
+      const monthlyRateEl = document.getElementById('tdModalMonthlyRate');
+      const dueEl = document.getElementById('tdModalDueDate');
+      const paidEl = document.getElementById('tdModalPaidOnDate');
+      const totPaidEl = document.getElementById('tdModalTotalPaid');
+      const totEl = document.getElementById('tdModalTotalAmount');
+      const receiptThumb = document.getElementById('tdModalReceiptThumbnail');
+      const receiptBtnLabel = document.getElementById('tdModalReceiptBtnLabel');
+
+      const fmtPeso = (val) => `₱${Number(val || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+      const syncModalBillingSummary = (info, latestRentObj = null, latestDepositObj = null) => {
+        if (!info) return;
+        const settle = info.settlement || {};
+        const monthlyRate = parseFloat(info.monthly_rate ?? info.total_monthly_rent ?? baseRent) || baseRent;
+        const actualOwed = parseFloat(info.actual_owed ?? settle.actual_owed ?? (info.is_paid_up ? 0 : monthlyRate)) || 0;
+        const totalPaid = parseFloat(info.total_paid ?? settle.total_amount_paid ?? 0) || 0;
+        const advCredit = parseFloat(info.advance_credit ?? settle.advance_credit ?? 0) || 0;
+        const isCredit = !!info.is_credit_balance || advCredit > 0.01;
+        const isPaidUp = (typeof info.is_paid_up === 'boolean') ? info.is_paid_up : (actualOwed <= 0.01);
+        const overdueDaysVal = isPaidUp ? 0 : (parseInt(info.overdue_days ?? settle.overdue_days ?? 0, 10) || 0);
+        const covMonths = isPaidUp ? (parseInt(info.months_covered_by_credit || 0, 10) || 0) : 0;
+        const covUntil = info.covered_until_display ? String(info.covered_until_display) : '';
+
+        // Payment Status badge
+        const payStatusText = String(
+          info.payment_status ||
+          (isPaidUp ? 'PAID' : (overdueDaysVal > 0 ? 'OVERDUE' : ((settle.pending_count > 0 && settle.unpaid_count === 0) ? 'PENDING' : 'UNPAID')))
+        ).toUpperCase();
+        if (payBadge) {
+          payBadge.style.backgroundColor = '';
+          payBadge.style.color = '';
+          payBadge.textContent = payStatusText;
+          payBadge.className = payStatusText === 'PAID'
+            ? 'td-badge-pill td-badge-success'
+            : (payStatusText === 'PENDING' ? 'td-badge-pill td-badge-warning' : 'td-badge-pill td-badge-danger');
+        }
+
+        // Standing badge
+        if (lateStandingBadge) {
+          lateStandingBadge.style.backgroundColor = '';
+          lateStandingBadge.style.color = '';
+          if (!isPaidUp && overdueDaysVal > 0) {
+            lateStandingBadge.textContent = `OVERDUE (${overdueDaysVal} ${overdueDaysVal === 1 ? 'DAY' : 'DAYS'} LATE)`;
+            lateStandingBadge.className = 'td-badge-pill td-badge-danger';
+          } else if (!isPaidUp) {
+            const fallbackLabel = String(info.standing_label || 'UNPAID BALANCE').toUpperCase();
+            lateStandingBadge.textContent = fallbackLabel;
+            lateStandingBadge.className = 'td-badge-pill td-badge-warning';
+          } else if (covMonths > 0) {
+            lateStandingBadge.textContent = covUntil ? `PAID IN ADVANCE (${covUntil.toUpperCase()})` : 'PAID IN ADVANCE';
+            lateStandingBadge.className = 'td-badge-pill td-badge-success';
+          } else {
+            lateStandingBadge.textContent = 'UP TO DATE';
+            lateStandingBadge.className = 'td-badge-pill td-badge-success';
+          }
+        }
+
+        // Advance Deposit status
+        let depAmt = parseFloat(info.deposit_amount ?? (latestDepositObj ? (latestDepositObj.amount_due || latestDepositObj.amount_paid) : 0) ?? baseRent) || baseRent;
+        let depLabelStatus = String(info.deposit_status_label || '').toUpperCase();
+        if (!depLabelStatus && latestDepositObj) {
+          const ldAmt = parseFloat(latestDepositObj.amount_paid) || 0;
+          const ldSt = String(latestDepositObj.status || '').toLowerCase();
+          depLabelStatus = (['approved', 'verified', 'paid'].includes(ldSt) || (depAmt > 0 && ldAmt >= depAmt))
+            ? 'PAID'
+            : (ldSt === 'pending' ? 'PENDING' : 'UNPAID');
+        }
+        if (!depLabelStatus) depLabelStatus = 'UNPAID';
+        if (depLabel) depLabel.textContent = `ADVANCE DEPOSIT: ${fmtPeso(depAmt)}`;
+        if (depBadge) {
+          depBadge.textContent = depLabelStatus;
+          depBadge.className = depLabelStatus === 'PAID'
+            ? 'td-badge-pill td-badge-success'
+            : (depLabelStatus === 'PENDING' ? 'td-badge-pill td-badge-warning' : 'td-badge-pill td-badge-danger');
+          depBadge.style.backgroundColor = '';
+          depBadge.style.color = '';
+        }
+
+        // Advance Credit banner row
+        if (advRow && advBadge) {
+          if (advCredit > 0.01) {
+            const suffix = covMonths > 0
+              ? ` (${covMonths} mo${covMonths === 1 ? '' : 's'}${covUntil ? ' · until ' + covUntil : ''})`
+              : '';
+            advBadge.textContent = `${info.advance_credit_formatted || ('+' + fmtPeso(advCredit))}${suffix}`;
+            advRow.style.display = 'flex';
+          } else {
+            advRow.style.display = 'none';
+          }
+        }
+
+        // Metrics grid
+        if (monthlyRateEl) {
+          monthlyRateEl.textContent = info.monthly_rate_formatted || fmtPeso(monthlyRate);
+        }
+        if (totEl) {
+          totEl.style.color = '';
+          if (isCredit) {
+            totEl.textContent = info.current_balance_formatted || `+${fmtPeso(advCredit)}`;
+            totEl.style.color = '#15803D';
+          } else if (actualOwed > 0.01) {
+            totEl.textContent = info.current_balance_formatted || fmtPeso(actualOwed);
+            totEl.style.color = '#B91C1C';
+          } else {
+            totEl.textContent = info.current_balance_formatted || '₱0.00';
+            totEl.style.color = '#15803D';
+          }
+        }
+        if (totPaidEl) {
+          totPaidEl.textContent = info.total_paid_formatted || fmtPeso(totalPaid);
+        }
+        if (dueEl) {
+          const nextDueText = info.next_due_date_formatted || (info.next_due_date ? fmtShortDate(info.next_due_date) : (latestRentObj && latestRentObj.due_date ? fmtShortDate(latestRentObj.due_date) : '--/--/--'));
+          dueEl.textContent = nextDueText;
+        }
+        if (paidEl) {
+          const paidDateText = info.last_paid_date_formatted || (info.last_paid_date ? fmtShortDate(info.last_paid_date) : '--/--/--');
+          paidEl.textContent = paidDateText;
+        }
+
+        const resolvedReceipt = info.latest_receipt_filename
+          || (latestRentObj && latestRentObj.receipt_filename)
+          || (latestDepositObj && latestDepositObj.receipt_filename)
+          || null;
+        if (resolvedReceipt) {
+          window.currentActiveTenantReceiptPhoto = resolvedReceipt;
+        }
+        if (receiptThumb && receiptBtnLabel) {
+          if (window.currentActiveTenantReceiptPhoto) {
+            receiptBtnLabel.textContent = 'VIEW PHOTO';
+            receiptThumb.style.opacity = '1';
+            receiptThumb.style.cursor = 'pointer';
+          } else {
+            receiptBtnLabel.textContent = 'NO RECEIPT';
+            receiptThumb.style.opacity = '0.58';
+            receiptThumb.style.cursor = 'not-allowed';
+          }
         }
       };
-      syncTenantLateStandingBadge(!!t.is_paid_up, t.overdue_days || (t.settlement ? t.settlement.overdue_days : 0), t.months_covered_by_credit, t.covered_until_display);
 
-      const dueEl = document.getElementById('tdModalDueDate');
-      if (dueEl) dueEl.textContent = fmtShortDate(t.next_due_date || new Date().toISOString());
-
-      const paidEl = document.getElementById('tdModalPaidOnDate');
-      if (paidEl) paidEl.textContent = t.is_paid_up ? fmtShortDate(new Date().toISOString()) : '--/--/--';
-
-      const totEl = document.getElementById('tdModalTotalAmount');
-      const initDisplayRate = parseFloat(t.total_monthly_rent || baseRent) || baseRent;
-      if (totEl) totEl.textContent = `PHP ${initDisplayRate.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      syncModalBillingSummary(t);
 
       // 5. Asynchronously Fetch Real-Time Billing & Receipt Data
       if (t.id) {
@@ -7868,15 +8292,30 @@ try {
                   let directoryNeedsRedraw = false;
                   window.directoryUnitsData.forEach(u => {
                     if (Array.isArray(u.tenants)) {
+                      let touched = false;
                       u.tenants = u.tenants.map(cached => {
                         if (parseInt(cached.id, 10) === parseInt(data.tenant.id, 10)) {
-                          if (cached.name !== data.tenant.name || cached.avatar_url !== data.tenant.avatar_url || cached.username !== data.tenant.username) {
+                          touched = true;
+                          if (
+                            cached.name !== data.tenant.name ||
+                            cached.avatar_url !== data.tenant.avatar_url ||
+                            cached.username !== data.tenant.username ||
+                            cached.is_paid_up !== data.tenant.is_paid_up ||
+                            cached.standing_label !== data.tenant.standing_label
+                          ) {
                             directoryNeedsRedraw = true;
                           }
                           return { ...cached, ...data.tenant };
                         }
                         return cached;
                       });
+                      if (touched) {
+                        const allSettled = u.tenants.every(occ => !!occ.is_paid_up);
+                        const maxOv = Math.max(0, ...u.tenants.map(occ => parseInt(occ.overdue_days || 0, 10) || 0));
+                        u.is_paid_up = allSettled;
+                        u.overdue_days = allSettled ? 0 : maxOv;
+                        u.card_state = allSettled ? 'occupied_paid' : 'occupied_unpaid';
+                      }
                     }
                   });
                   if (directoryNeedsRedraw) {
@@ -7954,84 +8393,8 @@ try {
                     }
                   }
                 }
-              }
 
-              if (data.tenant) {
-                syncAdvanceCreditDisplay(data.tenant.advance_credit, data.tenant.advance_credit_formatted, data.tenant.months_covered_by_credit, data.tenant.covered_until_display);
-                if (dueEl && data.tenant.next_due_date) {
-                  dueEl.textContent = fmtShortDate(data.tenant.next_due_date);
-                }
-              }
-
-              // Latest Rent Billing
-              if (data.latest_rent) {
-                const lr = data.latest_rent;
-                const rDue = parseFloat(lr.amount_due) || parseFloat(data.tenant?.total_monthly_rent || baseRent) || baseRent;
-                const rPaid = parseFloat(lr.amount_paid) || 0;
-                const liveIsSettled = (data.tenant && typeof data.tenant.is_paid_up === 'boolean') ? data.tenant.is_paid_up : (lr.status === 'approved' || (rDue > 0 && rPaid >= rDue));
-                const isPaid = liveIsSettled || (lr.status === 'approved' || (rDue > 0 && rPaid >= rDue));
-                const isPending = !liveIsSettled && (lr.status === 'pending');
-
-                if (payBadge) {
-                  payBadge.style.backgroundColor = '';
-                  payBadge.style.color = '';
-                  if (isPaid) {
-                    payBadge.textContent = 'PAID';
-                    payBadge.className = 'td-badge-pill td-badge-success';
-                  } else if (isPending) {
-                    payBadge.textContent = 'PENDING';
-                    payBadge.className = 'td-badge-pill td-badge-warning';
-                  } else {
-                    payBadge.textContent = 'UNPAID';
-                    payBadge.className = 'td-badge-pill td-badge-danger';
-                  }
-                }
-
-                const resolvedNextDue = (data.tenant && data.tenant.next_due_date) ? data.tenant.next_due_date : lr.due_date;
-                if (dueEl && resolvedNextDue) dueEl.textContent = fmtShortDate(resolvedNextDue);
-                if (paidEl) paidEl.textContent = lr.payment_date ? fmtShortDate(lr.payment_date) : (isPaid ? fmtShortDate(lr.due_date) : '--/--/--');
-                if (totEl) totEl.textContent = `PHP ${rDue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-                let liveOverdueDays = (data.tenant && data.tenant.overdue_days !== undefined) ? parseInt(data.tenant.overdue_days, 10) : 0;
-                if (!liveIsSettled && liveOverdueDays <= 0 && lr.due_date) {
-                  const computedDays = computeDaysLateClient(lr.due_date, SERVER_MANILA_TODAY);
-                  if (computedDays !== null && computedDays > 0) liveOverdueDays = computedDays;
-                }
-                syncTenantLateStandingBadge(liveIsSettled, liveOverdueDays, data.tenant?.months_covered_by_credit, data.tenant?.covered_until_display);
-                if (lr.receipt_filename) {
-                  window.currentActiveTenantReceiptPhoto = lr.receipt_filename;
-                }
-              } else if (data.tenant) {
-                const liveIsSettled = !!data.tenant.is_paid_up;
-                if (payBadge) {
-                  payBadge.textContent = liveIsSettled ? 'PAID' : 'UNPAID';
-                  payBadge.className = liveIsSettled ? 'td-badge-pill td-badge-success' : 'td-badge-pill td-badge-danger';
-                }
-                syncTenantLateStandingBadge(liveIsSettled, data.tenant.overdue_days || 0, data.tenant.months_covered_by_credit, data.tenant.covered_until_display);
-                if (totEl && data.tenant.total_monthly_rent) {
-                  const rTot = parseFloat(data.tenant.total_monthly_rent) || baseRent;
-                  totEl.textContent = `PHP ${rTot.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-                }
-              }
-
-              // Deposit Status
-              if (data.latest_deposit) {
-                const ld = data.latest_deposit;
-                const depAmt = parseFloat(ld.amount_due || ld.amount_paid) || baseRent;
-                if (depLabel) depLabel.textContent = `DEPOSIT: PHP ${Math.round(depAmt)}`;
-                if (depBadge) {
-                  const isDepDone = (ld.status === 'approved' || parseFloat(ld.amount_paid) >= depAmt);
-                  depBadge.textContent = isDepDone ? 'DONE' : (ld.status === 'pending' ? 'PENDING' : 'UNPAID');
-                  depBadge.className = isDepDone ? 'td-badge-pill td-badge-success' : (ld.status === 'pending' ? 'td-badge-pill td-badge-warning' : 'td-badge-pill td-badge-danger');
-                  depBadge.style.backgroundColor = '';
-                  depBadge.style.color = '';
-                }
-                if (!window.currentActiveTenantReceiptPhoto && ld.receipt_filename) {
-                  window.currentActiveTenantReceiptPhoto = ld.receipt_filename;
-                }
-              }
-
-              if (!window.currentActiveTenantReceiptPhoto && data.tenant && data.tenant.latest_receipt_filename) {
-                window.currentActiveTenantReceiptPhoto = data.tenant.latest_receipt_filename;
+                syncModalBillingSummary(data.tenant, data.latest_rent || null, data.latest_deposit || null);
               }
             }
           })
@@ -8136,12 +8499,17 @@ try {
 
       if (pwInput.type === 'password') {
         pwInput.type = 'text';
-        toggleBtn.innerHTML = window.rcIcon('eye-off', 'w-4 h-4');
+        toggleBtn.innerHTML = window.rcIcon('eye-off', '', 'style="width:18px;height:18px;pointer-events:none;"');
         toggleBtn.setAttribute('aria-label', 'Hide password');
+        toggleBtn.setAttribute('title', 'Hide Password');
       } else {
         pwInput.type = 'password';
-        toggleBtn.innerHTML = window.rcIcon('eye', 'w-4 h-4');
+        toggleBtn.innerHTML = window.rcIcon('eye', '', 'style="width:18px;height:18px;pointer-events:none;"');
         toggleBtn.setAttribute('aria-label', 'Show password');
+        toggleBtn.setAttribute('title', 'Show Password');
+      }
+      if (window.lucide && typeof window.lucide.createIcons === 'function') {
+        window.lucide.createIcons();
       }
     }
 
@@ -8537,12 +8905,17 @@ try {
       if (!pwInput || !toggleBtn) return;
       if (pwInput.type === 'password') {
         pwInput.type = 'text';
-        toggleBtn.innerHTML = window.rcIcon ? window.rcIcon('eye-off', 'w-4 h-4') : '👁';
+        toggleBtn.innerHTML = window.rcIcon ? window.rcIcon('eye-off', '', 'style="width:18px;height:18px;pointer-events:none;"') : '👁';
         toggleBtn.setAttribute('aria-label', 'Hide password');
+        toggleBtn.setAttribute('title', 'Hide Password');
       } else {
         pwInput.type = 'password';
-        toggleBtn.innerHTML = window.rcIcon ? window.rcIcon('eye', 'w-4 h-4') : '👁';
+        toggleBtn.innerHTML = window.rcIcon ? window.rcIcon('eye', '', 'style="width:18px;height:18px;pointer-events:none;"') : '👁';
         toggleBtn.setAttribute('aria-label', 'Show password');
+        toggleBtn.setAttribute('title', 'Show Password');
+      }
+      if (window.lucide && typeof window.lucide.createIcons === 'function') {
+        window.lucide.createIcons();
       }
     }
 
@@ -8671,7 +9044,7 @@ try {
 
       if (!checkboxEl || !checkboxEl.checked) {
         if (errEl) {
-          errEl.textContent = 'Please tick the confirmation box confirming you checked outstanding bills and pending payments before proceeding.';
+          errEl.textContent = 'Please confirm that the tenant is moving out on the selected date before proceeding.';
           errEl.style.display = 'block';
         }
         return;
@@ -8728,13 +9101,14 @@ try {
           closeTenantDetailsModal();
           syncDashboardAfterTenantArchived(result);
         } else if (res.ok && result.status === 'success' && !result.archived) {
-          // Decoupled Move-Out with unpaid balance: unit is immediately available, account stays active until settled
-          showToast(result.message || 'Tenant marked as moved out. Unit is now available; account will remain active until balance is settled.', 'info');
+          // Decoupled Move-Out with unpaid balance: unit is immediately available, tenant appears under Moved-Out Unsettled Balances
+          showToast(result.message || 'Tenant marked as moved out. Unit is now available; account remains under Unsettled Balances until fully paid.', 'info');
           closeMoveOutConfirmModal(true);
           closeTenantDetailsModal();
           markRowAsMovedOutPendingSettlement(activeMoveOutContext.tenantId);
           if (typeof loadDashboardAnalytics === 'function') loadDashboardAnalytics();
-          if (typeof loadTenantDirectory === 'function') loadTenantDirectory();
+          if (typeof fetchActiveDirectoryUnits === 'function') fetchActiveDirectoryUnits();
+          if (typeof loadArchivedTenants === 'function') loadArchivedTenants();
         } else if (res.ok && result.status === 'pending_settlement' && !result.archived) {
           if (result.settlement) {
             renderMoveOutSettlementAudit(result.settlement);
@@ -8980,6 +9354,7 @@ try {
     }
 
     let cachedArchivedTenants = [];
+    let cachedUnsettledMovedOut = <?= json_encode($unsettledMovedOutList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
     let isArchivedTenantsLoading = false;
 
     function normalizeArchivedUnitLabel(rawUnit) {
@@ -9049,18 +9424,26 @@ try {
         const data = await res.json();
 
         if (res.ok && data.status === 'success') {
+          cachedUnsettledMovedOut = (data.unsettled_moved_out || []).map(t => ({
+            ...t,
+            archived_unit_number: normalizeArchivedUnitLabel(t.archived_unit_number || '')
+          }));
           cachedArchivedTenants = (data.archived_tenants || []).map(t => ({
             ...t,
             archived_unit_number: normalizeArchivedUnitLabel(t.archived_unit_number || '')
           }));
           const count = cachedArchivedTenants.length;
+          const unsettledCount = cachedUnsettledMovedOut.length;
+          const totalDirBadge = count + unsettledCount;
 
-          if (countBadge) countBadge.textContent = `${count} Archived Record${count === 1 ? '' : 's'}`;
-          if (dirBadge) dirBadge.textContent = count;
+          const unsettledBadge = document.getElementById('unsettledMovedOutCountBadge');
+          if (unsettledBadge) unsettledBadge.textContent = `${unsettledCount} Unsettled Moved-Out`;
+          if (countBadge) countBadge.textContent = `${count} Settled Archived`;
+          if (dirBadge) dirBadge.textContent = totalDirBadge;
           const ovArch = document.getElementById('overviewArchivedTenants');
           if (ovArch) ovArch.textContent = String(count);
 
-          populateArchivedFilterDropdowns(cachedArchivedTenants);
+          populateArchivedFilterDropdowns([...cachedUnsettledMovedOut, ...cachedArchivedTenants]);
           applyArchivedFilters(!preserveCurrentFilters);
         } else {
           if (tbody) {
@@ -9105,27 +9488,14 @@ try {
       applyArchivedFilters(true);
     }
 
-    /**
-     * Combined search + unit filter + move-out month filter + sort + pagination for archived tenants.
-     */
-    function applyArchivedFilters(resetPage = true) {
-      seedArchivedTenantsFromDom();
-      if (resetPage && typeof ownerPaginationState !== 'undefined') {
-        ownerPaginationState.archivedTenants = 1;
-      }
-
-      const localQuery = (document.getElementById('archivedTenantSearchInput')?.value || '').trim().toLowerCase();
-      const globalQuery = (typeof getActiveUniversalSearchQuery === 'function') ? getActiveUniversalSearchQuery() : '';
-      const unitFilter = (document.getElementById('archivedUnitFilter')?.value || '').trim();
-      const moveOutFilter = (document.getElementById('archivedMoveOutFilter')?.value || '').trim();
-      const sortOrder = (document.getElementById('archivedSortOrder')?.value || 'newest');
-
-      const allRecords = cachedArchivedTenants || [];
-      let filtered = allRecords.filter(t => {
+    function filterAndSortArchivedList(records, criteria) {
+      const { localQuery, globalQuery, unitFilter, moveOutFilter, sortOrder } = criteria;
+      const filtered = (records || []).filter(t => {
         const tUnit = normalizeArchivedUnitLabel(t.archived_unit_number || '');
         const haystack = [
           t.name, t.email, t.phone, tUnit,
-          t.formatted_move_in, t.formatted_move_out, t.formatted_deleted_at
+          t.formatted_move_in, t.formatted_move_out, t.formatted_deleted_at,
+          t.due_overdue_display, t.unsettled_status_label
         ].filter(Boolean).join(' ').toLowerCase();
 
         if (localQuery && typeof matchesSearchTokens === 'function' && !matchesSearchTokens(haystack, localQuery)) {
@@ -9170,18 +9540,104 @@ try {
         return sortOrder === 'oldest' ? (idA - idB) : (idB - idA);
       });
 
-      const hasActiveCriteria = Boolean(localQuery || globalQuery || unitFilter || moveOutFilter);
-      const countBadge = document.getElementById('archivedTenantCountBadge');
-      if (countBadge) {
-        const total = allRecords.length;
-        if (hasActiveCriteria) {
-          countBadge.textContent = `${filtered.length} of ${total} Record${total === 1 ? '' : 's'}`;
-        } else {
-          countBadge.textContent = `${total} Archived Record${total === 1 ? '' : 's'}`;
-        }
+      return filtered;
+    }
+
+    /**
+     * Combined search + unit filter + move-out month filter + sort + pagination for both Unsettled Moved-Out and Settled Archived tenants.
+     */
+    function applyArchivedFilters(resetPage = true) {
+      seedArchivedTenantsFromDom();
+      if (resetPage && typeof ownerPaginationState !== 'undefined') {
+        ownerPaginationState.archivedTenants = 1;
       }
 
-      renderArchivedTenantsTable(filtered, hasActiveCriteria);
+      const criteria = {
+        localQuery: (document.getElementById('archivedTenantSearchInput')?.value || '').trim().toLowerCase(),
+        globalQuery: (typeof getActiveUniversalSearchQuery === 'function') ? getActiveUniversalSearchQuery() : '',
+        unitFilter: (document.getElementById('archivedUnitFilter')?.value || '').trim(),
+        moveOutFilter: (document.getElementById('archivedMoveOutFilter')?.value || '').trim(),
+        sortOrder: (document.getElementById('archivedSortOrder')?.value || 'newest')
+      };
+
+      const unsettledAll = cachedUnsettledMovedOut || [];
+      const settledAll = cachedArchivedTenants || [];
+      const filteredUnsettled = filterAndSortArchivedList(unsettledAll, criteria);
+      const filteredSettled = filterAndSortArchivedList(settledAll, criteria);
+
+      const hasActiveCriteria = Boolean(criteria.localQuery || criteria.globalQuery || criteria.unitFilter || criteria.moveOutFilter);
+      const unsettledBadge = document.getElementById('unsettledMovedOutCountBadge');
+      if (unsettledBadge) {
+        unsettledBadge.textContent = hasActiveCriteria
+          ? `${filteredUnsettled.length} of ${unsettledAll.length} Unsettled`
+          : `${unsettledAll.length} Unsettled Moved-Out`;
+      }
+      const countBadge = document.getElementById('archivedTenantCountBadge');
+      if (countBadge) {
+        const total = settledAll.length;
+        countBadge.textContent = hasActiveCriteria
+          ? `${filteredSettled.length} of ${total} Settled`
+          : `${total} Settled Archived`;
+      }
+
+      renderUnsettledMovedOutTable(filteredUnsettled, hasActiveCriteria);
+      renderArchivedTenantsTable(filteredSettled, hasActiveCriteria);
+    }
+
+    function renderUnsettledMovedOutTable(list, isFiltered = false) {
+      const tbody = document.getElementById('unsettledMovedOutTableBody');
+      if (!tbody) return;
+
+      const items = Array.isArray(list) ? list : [];
+      if (items.length === 0) {
+        const msg = isFiltered
+          ? 'No unsettled moved-out tenants match your filter.'
+          : 'No moved-out tenants with unsettled balances.';
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="4" style="text-align: center; padding: 26px 14px; color: #6b563c; font-size: 13px;">
+              <strong>${escapeHtml(msg)}</strong>
+            </td>
+          </tr>
+        `;
+        return;
+      }
+
+      tbody.innerHTML = items.map(t => {
+        const tenantUnit = normalizeArchivedUnitLabel(t.archived_unit_number || 'Unit N/A');
+        const moveOutFormatted = t.formatted_move_out || 'Not set';
+        const dueDisplay = t.due_overdue_display || '0 days';
+        const daysOv = parseInt(t.days_overdue || 0, 10) || 0;
+        const statusLabel = t.unsettled_status_label || 'Not Paid Yet';
+        const isWaiting = t.unsettled_status_type === 'waiting_approval';
+        const pillStyle = isWaiting
+          ? 'background: #FEF3C7; color: #92400E; border: 1px solid rgba(217, 119, 6, 0.45);'
+          : 'background: #FEE2E2; color: #991B1B; border: 1px solid rgba(220, 38, 38, 0.4);';
+
+        return `
+          <tr class="cursor-pointer hover:bg-[#FEF3C7]/45 transition-colors archived-tenant-row"
+              onclick="openArchivedModal(${t.id})"
+              title="Click to inspect unsettled bills, payments, and tenant details"
+              style="border-bottom: 1px solid rgba(181, 143, 83, 0.25);">
+            <td style="padding: 13px 16px; font-weight: 700; color: #0f172a;">
+              <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                ${renderJsTenantAvatarHtml(t, t.name || 'Tenant', 34)}
+                <div style="min-width: 0;">
+                  <div class="truncate" title="${escapeHtml(t.name || '')}">${escapeHtml(t.name || '')}</div>
+                  <span class="clay-badge" style="margin-top: 2px; background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 10.5px; padding: 1px 7px;">${escapeHtml(tenantUnit)}</span>
+                </div>
+              </div>
+            </td>
+            <td style="padding: 13px 14px; color: #7c2d12; font-weight: 700; font-size: 13px;">${escapeHtml(moveOutFormatted)}</td>
+            <td style="padding: 13px 14px; font-size: 12.5px; font-weight: 700; color: ${daysOv > 0 ? '#b91c1c' : '#475569'};">${escapeHtml(dueDisplay)}</td>
+            <td style="padding: 13px 14px;">
+              <span class="clay-badge" style="${pillStyle} font-weight: 800; font-size: 11.5px; padding: 4px 10px; border-radius: 9999px; display: inline-block;">
+                ${escapeHtml(statusLabel)}
+              </span>
+            </td>
+          </tr>
+        `;
+      }).join('');
     }
 
     /**
@@ -9303,11 +9759,7 @@ try {
 
       let html = '';
       pagedTenants.forEach(t => {
-        const initial = (t.name ? t.name.charAt(0) : 'T').toUpperCase();
-        const avatarSrc = resolveTenantAvatarSrc(t);
-        const avatarHtml = avatarSrc
-          ? `<img src="${escapeHtml(avatarSrc)}" alt="${escapeHtml(t.name)}" style="width: 34px; height: 34px; border-radius: 50%; object-fit: cover; border: 1.5px solid #cbd5e1; flex-shrink: 0;" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';"><div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: none; align-items: center; justify-content: center; flex-shrink: 0;">${initial}</div>`
-          : `<div style="width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #64748b, #475569); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">${initial}</div>`;
+        const avatarHtml = renderJsTenantAvatarHtml(t, t.name || 'Tenant', 34);
 
         const tenantUnit = t.archived_unit_number || 'Unit N/A';
         const moveInFormatted = t.formatted_move_in || '—';
@@ -9435,7 +9887,21 @@ try {
         if (emEl) emEl.textContent = t.emergency_contact_display || '—';
 
         const delDateEl = document.getElementById('archivedModalDeletedDate');
-        if (delDateEl) delDateEl.textContent = `Archived on ${t.formatted_deleted_at || 'Archived'}`;
+        const archBadgeEl = document.getElementById('archivedModalStatusBadge');
+        if (t.is_moved_out_unsettled) {
+          if (delDateEl) delDateEl.textContent = `Moved out ${t.formatted_move_out || '—'}`;
+          if (archBadgeEl) {
+            const pCount = (t.settlement && parseInt(t.settlement.pending_count || 0, 10)) || 0;
+            archBadgeEl.textContent = pCount > 0 ? 'Moved Out · Waiting Approval' : 'Moved Out · Unsettled';
+            archBadgeEl.className = 'px-2 py-0.5 text-[11px] font-bold rounded-full bg-amber-100 text-amber-900 border border-amber-400 uppercase tracking-wide';
+          }
+        } else {
+          if (delDateEl) delDateEl.textContent = `Archived on ${t.formatted_deleted_at || 'Archived'}`;
+          if (archBadgeEl) {
+            archBadgeEl.textContent = 'Archived · Settled';
+            archBadgeEl.className = 'px-2 py-0.5 text-[11px] font-bold rounded-full bg-emerald-100 text-emerald-900 border border-emerald-400 uppercase tracking-wide';
+          }
+        }
 
         // Avatar
         const avatarContainer = document.getElementById('archivedModalAvatarContainer');
@@ -10088,7 +10554,7 @@ try {
           </div>
           <div class="kanban-card-title" title="${escapeHtml(tk.title || 'Maintenance Request')}">${escapeHtml(tk.title || 'Maintenance Request')}</div>
           <div class="kanban-card-meta">
-            <span style="display:inline-flex;align-items:center;gap:4px;">${window.rcIcon ? window.rcIcon('user', 'w-3.5 h-3.5') : ''} ${escapeHtml(tk.tenant_name || 'Tenant')}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">${renderJsTenantAvatarHtml(tk, tk.tenant_name || 'Tenant', 22)} <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(tk.tenant_name || 'Tenant')}</span></span>
             <span>${escapeHtml(dateStr)}</span>
           </div>
         </article>
@@ -10450,7 +10916,12 @@ try {
               onclick="openTicketByIdFromCache(${tk.id})"
               title="Click to view maintenance ticket details">
             <td style="padding: 14px 16px; font-weight: 700; color: #56380E; white-space: nowrap;">#MT-${String(tk.id).padStart(4, '0')}</td>
-            <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;">${escapeHtml(tk.tenant_name || '-')}</td>
+            <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;">
+              <div style="display: flex; align-items: center; gap: 9px;">
+                ${renderJsTenantAvatarHtml(tk, tk.tenant_name || 'Tenant', 30)}
+                <span>${escapeHtml(tk.tenant_name || '-')}</span>
+              </div>
+            </td>
             <td style="padding: 14px 16px; white-space: nowrap;">
               <span class="clay-badge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 11px;">
                 ${escapeHtml(unitStr)}
@@ -10675,6 +11146,10 @@ try {
       }
 
       // 5. Tenant Info
+      const ticketAvatarSlot = document.getElementById('mdlTicketTenantAvatarSlot');
+      if (ticketAvatarSlot) {
+        ticketAvatarSlot.innerHTML = renderJsTenantAvatarHtml(tk, tk.tenant_name || 'Tenant', 28);
+      }
       const tenantNameEl = document.getElementById('mdlTenantName');
       if (tenantNameEl) tenantNameEl.textContent = tk.tenant_name || '-';
 
@@ -11197,7 +11672,7 @@ try {
           </div>
           <div class="kanban-card-title" title="${escapeHtml(rep.subject || 'Tenant Request')}">${escapeHtml(rep.subject || 'Tenant Request')}</div>
           <div class="kanban-card-meta">
-            <span style="display:inline-flex;align-items:center;gap:4px;">${window.rcIcon('user', 'w-3.5 h-3.5')} ${escapeHtml(rep.tenant_name || 'Tenant')}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">${renderJsTenantAvatarHtml(rep, rep.tenant_name || 'Tenant', 22)} <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(rep.tenant_name || 'Tenant')}</span></span>
             <span>${escapeHtml(dateStr)}</span>
           </div>
         `;
@@ -11273,7 +11748,12 @@ try {
               onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openReportByIdFromCache(${rep.id}); }"
               title="Click to view reviewed request details">
             <td style="padding: 14px 16px; font-weight: 700; color: #56380E; white-space: nowrap;">#GR-${String(rep.id).padStart(4, '0')}</td>
-            <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;">${escapeHtml(rep.tenant_name || '-')}</td>
+            <td style="padding: 14px 16px; font-weight: 600; color: #0f172a; white-space: nowrap;">
+              <div style="display: flex; align-items: center; gap: 9px;">
+                ${renderJsTenantAvatarHtml(rep, rep.tenant_name || 'Tenant', 30)}
+                <span>${escapeHtml(rep.tenant_name || '-')}</span>
+              </div>
+            </td>
             <td style="padding: 14px 16px; white-space: nowrap;">
               <span class="clay-badge" style="background: #F3E4C6; color: #56380E; border: 1px solid rgba(181, 143, 83, 0.35); font-weight: 800; font-size: 11px;">
                 ${escapeHtml(unitStr)}
@@ -11652,20 +12132,7 @@ try {
     }
 
     function resolveReportTenantAvatarUrl(rep) {
-      if (!rep) return '';
-      const raw = String(rep.tenant_avatar_url || rep.tenant_profile_picture || rep.profile_picture || rep.avatar_url || '').trim().replace(/\\/g, '/');
-      if (!raw) return '';
-      if (/^(https?:\/\/|data:image\/)/i.test(raw)) return raw;
-      let normalized = raw.replace(/^\.\//, '').replace(/\/{2,}/g, '/');
-      if (normalized.startsWith('/uploads/')) normalized = normalized.slice(1);
-      if (normalized.toLowerCase().startsWith('uploads/')) {
-        return normalized;
-      }
-      if (normalized.toLowerCase().startsWith('avatars/')) {
-        return 'uploads/' + encodeRelativeSegments(normalized);
-      }
-      if (normalized.startsWith('/')) return normalized;
-      return 'uploads/avatars/' + encodeURIComponent(decodeSafeSegment(normalized));
+      return resolveTenantAvatarSrc(rep);
     }
 
     function resolveReportAttachmentUrl(rawItem) {
@@ -12211,6 +12678,10 @@ try {
         payTypeElem.style.color = (p.payment_type === 'Advance Deposit') ? '#8C5319' : '#2E6F4E';
       }
 
+      const pdAvatarSlot = document.getElementById('pdTenantAvatarSlot');
+      if (pdAvatarSlot) {
+        pdAvatarSlot.innerHTML = renderJsTenantAvatarHtml(p, p.tenant_name || 'Resident', 32);
+      }
       document.getElementById('pdTenantName').textContent = p.tenant_name || 'Resident';
       document.getElementById('pdUnitNumber').textContent = p.unit_number || ('Unit ' + (p.unit_id || ''));
 

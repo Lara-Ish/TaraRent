@@ -509,10 +509,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newPassword = (string)($input['new_password'] ?? '');
             $confirmPassword = (string)($input['confirm_password'] ?? '');
 
-            if (empty($newPassword) || strlen($newPassword) < 6) {
-                $resp = ['status' => 'error', 'message' => 'Password must be at least 6 characters long.'];
-            } elseif ($newPassword !== $confirmPassword) {
-                $resp = ['status' => 'error', 'message' => 'Passwords do not match.'];
+            $formatErr = Auth::validateNewPassword($newPassword, $confirmPassword, null);
+            if ($formatErr !== null) {
+                $resp = ['status' => 'error', 'message' => $formatErr];
             } else {
                 $userId = (int)$_SESSION['forgot_pwd']['user_id'];
 
@@ -523,11 +522,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $userRole = (string)($userRow['role'] ?? 'tenant');
                 $currentHash = $userRow['password_hash'] ?? null;
 
-                if (!empty($currentHash) && password_verify($newPassword, (string)$currentHash)) {
+                $reuseErr = Auth::validateNewPassword($newPassword, $confirmPassword, !empty($currentHash) ? (string)$currentHash : null);
+                if ($reuseErr !== null) {
                     $resp = [
                         'status'  => 'error',
                         'success' => false,
-                        'message' => 'You cannot use your previous password as your new password.'
+                        'message' => $reuseErr
                     ];
                 } else {
                     $dbCommitted = false;
@@ -540,7 +540,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $newHash = password_hash($newPassword, PASSWORD_DEFAULT);
 
                         // 1. Update user password
-                        $upd = $pdo->prepare("UPDATE users SET password_hash = :hash, updated_at = NOW() WHERE id = :id");
+                        $upd = $pdo->prepare("UPDATE users SET password_hash = :hash, must_change_password = FALSE, updated_at = NOW() WHERE id = :id");
                         $upd->execute([':hash' => $newHash, ':id' => $userId]);
 
                         // 2. Mark this reset record used (Single-use enforcement)
@@ -1112,9 +1112,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
               id="screen3Password" 
               name="new_password" 
               class="tararent-input pr-10" 
-              placeholder="Enter at least 6 characters" 
+              style="padding-right: 42px;"
+              placeholder="At least 8 characters with 1 number" 
               required 
-              minlength="6"
+              minlength="8"
               autofocus
             >
             <button 
@@ -1124,8 +1125,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
               title="Show / Hide Password"
               aria-label="Show or Hide Password"
             >
-              <i data-lucide="eye" class="w-4 h-4"></i>
+              <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
             </button>
+          </div>
+          <div id="screen3PwdRules" class="mt-2 rounded-xl px-3 py-2 text-xs font-semibold space-y-1" style="background: rgba(0, 0, 0, 0.22); border: 1px solid rgba(255, 255, 255, 0.14);">
+            <div class="flex items-center gap-1.5 text-[#EFE7DA]/85" data-rule="length"><span class="rc-rule-dot">•</span><span>At least 8 characters</span></div>
+            <div class="flex items-center gap-1.5 text-[#EFE7DA]/85" data-rule="number"><span class="rc-rule-dot">•</span><span>At least 1 number</span></div>
+            <div class="flex items-center gap-1.5 text-[#EFE7DA]/85" data-rule="match"><span class="rc-rule-dot">•</span><span>Passwords match</span></div>
           </div>
         </div>
 
@@ -1140,9 +1146,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
               id="screen3ConfirmPassword" 
               name="confirm_password" 
               class="tararent-input pr-10" 
+              style="padding-right: 42px;"
               placeholder="Re-type your new password" 
               required 
-              minlength="6"
+              minlength="8"
             >
             <button 
               type="button" 
@@ -1151,7 +1158,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
               title="Show / Hide Password"
               aria-label="Show or Hide Password"
             >
-              <i data-lucide="eye" class="w-4 h-4"></i>
+              <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
             </button>
           </div>
         </div>
@@ -1266,11 +1273,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       if (!input) return;
       if (input.type === 'password') {
         input.type = 'text';
-        btn.innerHTML = '<i data-lucide="eye-off" class="w-4 h-4"></i>';
+        btn.innerHTML = '<i data-lucide="eye-off" style="width: 18px; height: 18px; pointer-events: none;"></i>';
         btn.title = 'Hide Password';
       } else {
         input.type = 'password';
-        btn.innerHTML = '<i data-lucide="eye" class="w-4 h-4"></i>';
+        btn.innerHTML = '<i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;"></i>';
         btn.title = 'Show Password';
       }
       if (window.lucide && typeof window.lucide.createIcons === 'function') {
@@ -1484,6 +1491,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // =========================================================================
     // SCREEN 3: RESET PASSWORD
     // =========================================================================
+    function updateScreen3PwdRules() {
+      const p1 = document.getElementById('screen3Password')?.value || '';
+      const p2 = document.getElementById('screen3ConfirmPassword')?.value || '';
+      const container = document.getElementById('screen3PwdRules');
+      if (!container) return;
+      const checks = {
+        length: p1.length >= 8,
+        number: /[0-9]/.test(p1),
+        match: p1.length > 0 && p1 === p2
+      };
+      Object.keys(checks).forEach((rule) => {
+        const el = container.querySelector(`[data-rule="${rule}"]`);
+        if (!el) return;
+        const met = checks[rule];
+        el.style.color = met ? '#6EE7B7' : 'rgba(239, 231, 218, 0.85)';
+        const dot = el.querySelector('.rc-rule-dot');
+        if (dot) dot.textContent = met ? '✓' : '•';
+      });
+    }
+    document.getElementById('screen3Password')?.addEventListener('input', updateScreen3PwdRules);
+    document.getElementById('screen3ConfirmPassword')?.addEventListener('input', updateScreen3PwdRules);
+
     async function handleResetPassword(e) {
       e.preventDefault();
       hideScreenAlert(3);
@@ -1491,8 +1520,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       const p1 = document.getElementById('screen3Password').value;
       const p2 = document.getElementById('screen3ConfirmPassword').value;
 
-      if (!p1 || p1.length < 6) {
-        showScreenAlert(3, 'Password must be at least 6 characters long.');
+      if (!p1 || p1.length < 8) {
+        showScreenAlert(3, 'Password must be at least 8 characters long.');
+        document.getElementById('screen3Password').focus();
+        return;
+      }
+
+      if (!/[0-9]/.test(p1)) {
+        showScreenAlert(3, 'Password must contain at least 1 number.');
         document.getElementById('screen3Password').focus();
         return;
       }

@@ -1470,8 +1470,10 @@ class VerificationService
             . "- PhilHealth ID: Philippine Health Insurance Corporation card / digitized PhilHealth ID (12-digit PIN).\n"
             . "- Student ID: School, college, university, or TESDA student ID card.\n"
             . "- Other Valid Government ID: BIR TIN ID, Pag-IBIG Loyalty Card (HDMF), Senior Citizen ID (OSCA), PWD ID (NCDA), Barangay ID, NBI Clearance, Police Clearance, OWWA eCard, Seafarer's Book (MARINA), Civil Service / IBP / Solo Parent ID.\n\n"
+            . "Extract the cardholder's personal fields separately and accurately from the ID (handling both 'LAST, FIRST MIDDLE' format and stacked labeled fields like Apelyido/Last Name, Mga Pangalan/Given Names, Gitnang Apelyido/Middle Name), carefully reading the text through any background rainbow guilloche watermarks, holographic overlays, or patterns.\n"
             . "Return ONLY valid raw JSON (no markdown fences) with keys:\n"
-            . "{\"is_valid_id\": boolean, \"detected_type\": string, \"matches_selected_type\": boolean, \"ocr_text\": string, \"reason\": string}";
+            . "{\"is_valid_id\": boolean, \"detected_type\": string, \"matches_selected_type\": boolean, \"first_name\": string, \"middle_name\": string, \"last_name\": string, \"full_name\": string, \"birth_date\": string, \"birthday\": string, \"ocr_text\": string, \"reason\": string}\n"
+            . "Where birth_date is normalized to YYYY-MM-DD (e.g. JANUARY 8, 2006 -> 2006-01-08) and birthday is the date text printed on the ID.";
 
         $parts[] = ['text' => $prompt];
         $parts[] = [
@@ -1558,11 +1560,28 @@ class VerificationService
             }
         }
 
+        $visionFirst = trim((string)($parsed['first_name'] ?? ''));
+        $visionMiddle = trim((string)($parsed['middle_name'] ?? ''));
+        $visionLast = trim((string)($parsed['last_name'] ?? ''));
+        $visionFull = trim((string)($parsed['full_name'] ?? ''));
+        if ($visionFull === '' && ($visionFirst !== '' || $visionLast !== '')) {
+            $visionFull = trim(implode(' ', array_filter([$visionFirst, $visionMiddle, $visionLast], fn($v) => $v !== '')));
+        }
+        $visionBirthDate = trim((string)($parsed['birth_date'] ?? ''));
+        $visionBirthdayRaw = trim((string)($parsed['birthday'] ?? ''));
+        $visionBirthday = $visionBirthDate !== '' ? $visionBirthDate : $visionBirthdayRaw;
+
         return [
             'matched' => $matchesSelected,
             'is_valid_id' => (bool)($parsed['is_valid_id'] ?? true),
             'detected_type' => (string)($parsed['detected_type'] ?? $detectedCanonical),
             'canonical_type' => $selectedCanonical,
+            'extracted_first_name' => $visionFirst,
+            'extracted_middle_name' => $visionMiddle,
+            'extracted_last_name' => $visionLast,
+            'extracted_name' => $visionFull,
+            'extracted_birthday' => $visionBirthday,
+            'extracted_birthday_raw' => $visionBirthdayRaw,
             'ocr_text' => trim((string)($parsed['ocr_text'] ?? '')),
             'reason' => trim((string)($parsed['reason'] ?? ($matchesSelected ? 'ID type matched' : 'The uploaded document does not match the selected ID type.'))),
             'required_keywords' => self::getKeywordsForIdType($selectedCanonical),
@@ -1578,12 +1597,13 @@ class VerificationService
      */
     public static function parseVisionJsonResponse(string $rawText): ?array
     {
-        $cleanJson = trim($rawText);
+        $cleanJson = preg_replace('/^\xEF\xBB\xBF/', '', trim($rawText));
         if ($cleanJson === '') {
             return null;
         }
         $cleanJson = (string)preg_replace('/^```(?:json)?\s*/i', '', $cleanJson);
         $cleanJson = trim((string)preg_replace('/\s*```$/', '', $cleanJson));
+        $cleanJson = (string)preg_replace('/,\s*([}\]])/', '$1', $cleanJson);
 
         $parsed = @json_decode($cleanJson, true);
         if (is_array($parsed)) {
@@ -1591,7 +1611,8 @@ class VerificationService
         }
 
         if (preg_match('/\{[\s\S]*\}/', $cleanJson, $m)) {
-            $parsed = @json_decode($m[0], true);
+            $block = (string)preg_replace('/,\s*([}\]])/', '$1', $m[0]);
+            $parsed = @json_decode($block, true);
             if (is_array($parsed)) {
                 return $parsed;
             }
@@ -1653,12 +1674,14 @@ class VerificationService
         string $idType,
         string $frontImagePath,
         string $rawOcrText = '',
-        ?string $backImagePath = null
+        ?string $backImagePath = null,
+        bool $requireStructuredExtraction = false
     ): array {
         $trimmedOcr = trim($rawOcrText);
+        $hasGeminiKey = defined('GEMINI_API_KEY') && trim((string)GEMINI_API_KEY) !== '';
 
-        // 1. Fast path: if supplied OCR text already cleanly matches selected ID type, pass immediately
-        if ($trimmedOcr !== '') {
+        // 1. Fast path: if supplied OCR text already cleanly matches selected ID type (and Vision extraction isn't required/available), pass immediately
+        if ($trimmedOcr !== '' && !($requireStructuredExtraction && $hasGeminiKey)) {
             $fastCheck = self::verifyIdTypeMatchesDocument($idType, $trimmedOcr);
             if (!empty($fastCheck['matched'])) {
                 return [
@@ -1679,6 +1702,11 @@ class VerificationService
                 'matched' => !empty($visionCheck['matched']),
                 'skipped' => false,
                 'raw_text' => $mergedOcr,
+                'extracted_first_name' => (string)($visionCheck['extracted_first_name'] ?? ''),
+                'extracted_middle_name' => (string)($visionCheck['extracted_middle_name'] ?? ''),
+                'extracted_last_name' => (string)($visionCheck['extracted_last_name'] ?? ''),
+                'extracted_name' => (string)($visionCheck['extracted_name'] ?? ''),
+                'extracted_birthday' => (string)($visionCheck['extracted_birthday'] ?? ''),
                 'type_check' => $visionCheck,
                 'method' => 'gemini_vision',
             ];
@@ -1694,19 +1722,27 @@ class VerificationService
         $hasServerTesseract = (self::findTesseractBinary() !== null);
         $hasConflict = !empty($multiPass['type_check']['conflicting_type']);
 
-        // Glare resilience: if OCR read recognizable ID card personal/civil fields without conflicting agency markers,
-        // avoid false rejection when glossy card glare obscured header letters.
-        if (empty($multiPass['type_check']['matched']) && !$hasConflict && self::hasRecognizableIdCardFields($combinedText)) {
-            $canonical = self::normalizeIdType($idType);
+        // Glare resilience: only allow layout rescue when selected ID's OWN structured pattern matched
+        // (or when "Other Valid Government ID" was chosen with multiple recognizable civic ID fields & no conflict).
+        $canonical = self::normalizeIdType($idType);
+        $structuredSelectedMatches = self::detectStructuredIdPatterns($canonical, $combinedText);
+        if (
+            empty($multiPass['type_check']['matched']) &&
+            !$hasConflict &&
+            (
+                !empty($structuredSelectedMatches) ||
+                ($canonical === 'Other Valid Government ID' && self::hasRecognizableIdCardFields($combinedText))
+            )
+        ) {
             return [
                 'matched' => true,
                 'skipped' => false,
                 'raw_text' => $combinedText,
                 'type_check' => [
                     'matched' => true,
-                    'reason' => "Matched {$canonical} via glare-tolerant ID card field layout.",
+                    'reason' => "Matched {$canonical} via glare-tolerant ID layout.",
                     'canonical_type' => $canonical,
-                    'detected_keywords' => ['ID_CARD_FIELD_LAYOUT'],
+                    'detected_keywords' => !empty($structuredSelectedMatches) ? $structuredSelectedMatches : ['ID_CARD_FIELD_LAYOUT'],
                     'required_keywords' => self::getKeywordsForIdType($canonical),
                 ],
                 'method' => 'ocr_glare_layout',
@@ -1736,6 +1772,184 @@ class VerificationService
             'raw_text' => $combinedText,
             'type_check' => $multiPass['type_check'],
             'method' => 'ocr_multipass',
+        ];
+    }
+
+    /**
+     * Strict pre-scan ID validation: verifies BOTH document type AND personal information
+     * (Full Name + Birthday from account creation) BEFORE allowing Step 2 Live Face Scan.
+     *
+     * @param string $idType Selected ID document type
+     * @param string $frontImagePath Path to front ID image
+     * @param array $accountUser Database user record ('name', 'birthday', ...)
+     * @param string $rawOcrText Optional client OCR text
+     * @param string|null $backImagePath Optional path to back ID image
+     * @param string|null $processedFrontPath Optional preprocessed front image
+     * @return array{
+     *   matched: bool,
+     *   code: string,
+     *   message: string,
+     *   raw_text: string,
+     *   details: array
+     * }
+     */
+    public static function validateIdBeforeFaceScan(
+        string $idType,
+        string $frontImagePath,
+        array $accountUser,
+        string $rawOcrText = '',
+        ?string $backImagePath = null,
+        ?string $processedFrontPath = null
+    ): array {
+        $trimmedOcr = trim($rawOcrText);
+        $isMockRequest = isset($_SERVER['HTTP_X_MOCK_OCR_NAME'])
+            || isset($_POST['mock_ocr_data'])
+            || isset($_SERVER['HTTP_X_MOCK_OCR_RAW']);
+
+        $extractedFromVision = [
+            'first_name' => '',
+            'middle_name' => '',
+            'last_name' => '',
+            'full_name' => '',
+            'birthday' => '',
+        ];
+        $typeCheck = [];
+
+        if ($isMockRequest) {
+            $ocrResult = self::extractIdDataWithOCR($frontImagePath, $trimmedOcr, $accountUser, $idType);
+            $effectiveOcr = trim((string)($ocrResult['raw_text'] ?? $trimmedOcr));
+            $typeCheck = self::verifyIdTypeMatchesDocument($idType, $effectiveOcr);
+            if (empty($typeCheck['matched'])) {
+                $reason = trim((string)preg_replace('/^(?:Verification\s+Failed:\s*)+/i', '', (string)($typeCheck['reason'] ?? '')));
+                return [
+                    'matched' => false,
+                    'code' => 'ID_TYPE_MISMATCH',
+                    'message' => $reason !== '' ? $reason : 'The uploaded document does not match the selected ID type.',
+                    'raw_text' => $effectiveOcr,
+                    'details' => $typeCheck,
+                ];
+            }
+        } else {
+            // If preprocessed image exists and client text is empty/sparse, also run server multi-pass on it
+            if ($trimmedOcr === '' && $processedFrontPath && file_exists($processedFrontPath)) {
+                $procDoc = self::validateIdDocument($idType, $processedFrontPath, '', $backImagePath);
+                if (!empty($procDoc['raw_text'])) {
+                    $trimmedOcr = trim((string)$procDoc['raw_text']);
+                }
+                if (!empty($procDoc['extracted_first_name'])) {
+                    $extractedFromVision['first_name'] = trim((string)$procDoc['extracted_first_name']);
+                }
+                if (!empty($procDoc['extracted_middle_name'])) {
+                    $extractedFromVision['middle_name'] = trim((string)$procDoc['extracted_middle_name']);
+                }
+                if (!empty($procDoc['extracted_last_name'])) {
+                    $extractedFromVision['last_name'] = trim((string)$procDoc['extracted_last_name']);
+                }
+                if (!empty($procDoc['extracted_name'])) {
+                    $extractedFromVision['full_name'] = trim((string)$procDoc['extracted_name']);
+                }
+                if (!empty($procDoc['extracted_birthday'])) {
+                    $extractedFromVision['birthday'] = trim((string)$procDoc['extracted_birthday']);
+                }
+            }
+
+            $docValidation = self::validateIdDocument($idType, $frontImagePath, $trimmedOcr, $backImagePath, true);
+            $effectiveOcr = trim((string)($docValidation['raw_text'] ?? $trimmedOcr));
+            $typeCheck = $docValidation['type_check'] ?? [];
+
+            if (!empty($docValidation['extracted_first_name'])) {
+                $extractedFromVision['first_name'] = trim((string)$docValidation['extracted_first_name']);
+            }
+            if (!empty($docValidation['extracted_middle_name'])) {
+                $extractedFromVision['middle_name'] = trim((string)$docValidation['extracted_middle_name']);
+            }
+            if (!empty($docValidation['extracted_last_name'])) {
+                $extractedFromVision['last_name'] = trim((string)$docValidation['extracted_last_name']);
+            }
+            if (!empty($docValidation['extracted_name'])) {
+                $extractedFromVision['full_name'] = trim((string)$docValidation['extracted_name']);
+            }
+            if (!empty($docValidation['extracted_birthday'])) {
+                $extractedFromVision['birthday'] = trim((string)$docValidation['extracted_birthday']);
+            }
+
+            // Hard stop if document clearly is NOT the selected ID type
+            if (empty($docValidation['matched']) && empty($docValidation['skipped'])) {
+                $reason = trim((string)preg_replace('/^(?:Verification\s+Failed:\s*)+/i', '', (string)($typeCheck['reason'] ?? '')));
+                return [
+                    'matched' => false,
+                    'code' => 'ID_TYPE_MISMATCH',
+                    'message' => $reason !== '' ? $reason : 'The uploaded document does not match the selected ID type.',
+                    'raw_text' => $effectiveOcr,
+                    'details' => $typeCheck,
+                ];
+            }
+
+            // Never silently pass an unreadable/blank image or skipped OCR without extracted identity info!
+            $hasReadableText = ($effectiveOcr !== '' && preg_match('/[A-Za-z]{2,}/', $effectiveOcr))
+                || ($extractedFromVision['full_name'] !== '' && $extractedFromVision['birthday'] !== '');
+            if (!$hasReadableText) {
+                return [
+                    'matched' => false,
+                    'code' => 'ID_UNREADABLE',
+                    'message' => 'Unable to verify personal information from the uploaded ID photo. Please upload a clearer, well-lit image of your matching ID before proceeding to face verification.',
+                    'raw_text' => $effectiveOcr,
+                    'details' => ['id_type_check' => $typeCheck, 'unreadable' => true],
+                ];
+            }
+
+            $ocrResult = self::extractIdDataWithOCR($frontImagePath, $effectiveOcr, $accountUser, $idType);
+        }
+
+        if (empty($ocrResult['success']) && $extractedFromVision['full_name'] === '' && $extractedFromVision['birthday'] === '') {
+            return [
+                'matched' => false,
+                'code' => 'ID_UNREADABLE',
+                'message' => 'Unable to read personal information from the uploaded ID. Please upload a clearer ID that matches your account.',
+                'raw_text' => $effectiveOcr ?? '',
+                'details' => ['id_type_check' => $typeCheck],
+            ];
+        }
+
+        $mergedExtracted = is_array($ocrResult) ? $ocrResult : [];
+        if ($extractedFromVision['first_name'] !== '') {
+            $mergedExtracted['first_name'] = $extractedFromVision['first_name'];
+        }
+        if ($extractedFromVision['middle_name'] !== '') {
+            $mergedExtracted['middle_name'] = $extractedFromVision['middle_name'];
+        }
+        if ($extractedFromVision['last_name'] !== '') {
+            $mergedExtracted['last_name'] = $extractedFromVision['last_name'];
+        }
+        if ($extractedFromVision['full_name'] !== '') {
+            $mergedExtracted['full_name'] = $extractedFromVision['full_name'];
+        }
+        if ($extractedFromVision['birthday'] !== '') {
+            $mergedExtracted['birthday'] = $extractedFromVision['birthday'];
+        }
+        if (empty($mergedExtracted['raw_text']) && !empty($effectiveOcr)) {
+            $mergedExtracted['raw_text'] = $effectiveOcr;
+        }
+
+        // Strict Personal Information Verification: Account Name & Birthday must match the ID!
+        $textMatch = self::compareIdTextWithAccount($mergedExtracted, $accountUser);
+        if (empty($textMatch['match'])) {
+            $errCode = !empty($textMatch['name_unreadable']) ? 'ID_UNREADABLE' : 'ID_INFO_MISMATCH';
+            return [
+                'matched' => false,
+                'code' => $errCode,
+                'message' => $textMatch['reason'] ?: 'The personal information on your uploaded ID does not match the details registered on your account. Please upload a matching ID.',
+                'raw_text' => (string)($mergedExtracted['raw_text'] ?? ''),
+                'details' => array_merge($textMatch, ['id_type_check' => $typeCheck]),
+            ];
+        }
+
+        return [
+            'matched' => true,
+            'code' => 'OK',
+            'message' => 'ID document type and personal information matched account records.',
+            'raw_text' => (string)($mergedExtracted['raw_text'] ?? ''),
+            'details' => array_merge($textMatch, ['id_type_check' => $typeCheck]),
         ];
     }
 
@@ -1858,9 +2072,11 @@ class VerificationService
             return [
                 'success' => true,
                 'full_name' => $parsed['full_name'],
-                'first_name' => '',
-                'last_name' => '',
+                'first_name' => $parsed['first_name'] ?? '',
+                'middle_name' => $parsed['middle_name'] ?? '',
+                'last_name' => $parsed['last_name'] ?? '',
                 'birthday' => $parsed['birthday'],
+                'birthday_is_explicit' => !empty($parsed['birthday_is_explicit']),
                 'id_type' => $parsed['id_type'] ?? $chosenType,
                 'id_number' => $parsed['id_number'] ?? '',
                 'raw_text' => $textToParse,
@@ -1898,69 +2114,103 @@ class VerificationService
 
         $extractedName = '';
         $extractedBirthday = '';
+        $rawExtractedBirthday = '';
+        $extractedBirthdayCandidates = [];
         $idNumber = '';
         $idType = 'Official ID';
 
-        // 1. Extract Birthday / Date of Birth from OCR text
+        // Track whether DOB came from an explicit DOB label vs unlabeled fallback scan
+        $birthdayIsExplicit = false;
+
+        // 1. Extract Birthday / Date of Birth from OCR text (supports bilingual PhilSys labels & line breaks)
+        $dobLabelPrefix = '(?:PETSA\s*NG\s*KAPANGANAKAN(?:\s*\/\s*DATE\s*OF\s*BIRTH)?|DATE\s*OF\s*BIRTH(?:\s*\/\s*PETSA\s*NG\s*KAPANGANAKAN)?|KAPANGANAKAN|BIRTHDATE|BIRTH\s*DATE|DOB|KAARAWAN|DATE\s*DE\s*NAISSANCE)';
         $dobPatterns = [
-            '/(?:DATE\s*OF\s*BIRTH|DOB|BIRTHDATE|BIRTH\s*DATE|KAARAWAN|DATE\s*DE\s*NAISSANCE)[\s:\-\.]+([0-9]{4}[\-\/\.][0-9]{1,2}[\-\/\.][0-9]{1,2})/i',
-            '/(?:DATE\s*OF\s*BIRTH|DOB|BIRTHDATE|BIRTH\s*DATE|KAARAWAN|DATE\s*DE\s*NAISSANCE)[\s:\-\.]+([0-9]{1,2}[\-\/\.][0-9]{1,2}[\-\/\.][0-9]{4})/i',
-            '/(?:DATE\s*OF\s*BIRTH|DOB|BIRTHDATE|BIRTH\s*DATE|KAARAWAN|DATE\s*DE\s*NAISSANCE)[\s:\-\.]+((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+[0-9]{1,2},?\s+[0-9]{4})/i',
-            '/(?:DATE\s*OF\s*BIRTH|DOB|BIRTHDATE|BIRTH\s*DATE|KAARAWAN|DATE\s*DE\s*NAISSANCE)[\s:\-\.]+([0-9]{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+[0-9]{4})/i',
+            '/' . $dobLabelPrefix . '[\s:\-\.\/]*\r?\n?\s*([0-9]{4}\s*[\-\/\.]\s*[0-9]{1,2}\s*[\-\/\.]\s*[0-9]{1,2})/i',
+            '/' . $dobLabelPrefix . '[\s:\-\.\/]*\r?\n?\s*([0-9]{1,2}\s*[\-\/\.]\s*[0-9]{1,2}\s*[\-\/\.]\s*[0-9]{4})/i',
+            '/' . $dobLabelPrefix . '[\s:\-\.\/]*\r?\n?\s*([A-Za-z]{3,12}\.?[\s\-]+[0-9]{1,2}[,\.\s\-]+(?:19|20)[0-9]{2})/i',
+            '/' . $dobLabelPrefix . '[\s:\-\.\/]*\r?\n?\s*([0-9]{1,2}[\s\-\/]+[A-Za-z]{3,12}\.?[\s,\-\/]+(?:19|20)[0-9]{2})/i',
+            '/' . $dobLabelPrefix . '[\s:\-\.\/]*\r?\n?\s*((?:19|20)[0-9]{2}[\s\-\/]+[A-Za-z]{3,12}\.?[\s\-\/]+[0-9]{1,2})/i',
         ];
 
         foreach ($dobPatterns as $pattern) {
             if (preg_match($pattern, $rawText, $matches)) {
                 $rawDate = trim($matches[1]);
-                $parsed = self::parseUniversalDate($rawDate);
+                $candidates = self::extractUniversalDateCandidates($rawDate);
+                $parsed = !empty($candidates) ? $candidates[0] : self::parseUniversalDate($rawDate);
                 if ($parsed) {
                     $extractedBirthday = $parsed;
+                    $rawExtractedBirthday = $rawDate;
+                    $extractedBirthdayCandidates = !empty($candidates) ? $candidates : [$parsed];
+                    $birthdayIsExplicit = true;
                     break;
                 }
             }
         }
 
-        // Standalone date pattern fallback
+        // Line-by-line DOB fallback (for labels stacked above values)
         if (empty($extractedBirthday)) {
-            if (preg_match('/\b(19\d\d|20[0-2]\d)[\-\/.](0[1-9]|1[0-2])[\-\/.](0[1-9]|[12]\d|3[01])\b/', $rawText, $matches)) {
-                $extractedBirthday = self::parseUniversalDate($matches[0]) ?? sprintf('%04d-%02d-%02d', (int)$matches[1], (int)$matches[2], (int)$matches[3]);
-            } elseif (preg_match('/\b(0[1-9]|1[0-2])[\-\/.](0[1-9]|[12]\d|3[01])[\-\/.](19\d\d|20[0-2]\d)\b/', $rawText, $matches)) {
-                $extractedBirthday = self::parseUniversalDate($matches[0]) ?? sprintf('%04d-%02d-%02d', (int)$matches[3], (int)$matches[1], (int)$matches[2]);
-            } elseif (preg_match('/\b([0-9]{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:19\d\d|20[0-2]\d))\b/i', $rawText, $matches)) {
-                $extractedBirthday = self::parseUniversalDate($matches[1]) ?? '';
-            } elseif (preg_match('/\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+[0-9]{1,2},?\s+(?:19\d\d|20[0-2]\d))\b/i', $rawText, $matches)) {
-                $extractedBirthday = self::parseUniversalDate($matches[1]) ?? '';
+            for ($i = 0; $i < count($lines) - 1; $i++) {
+                if (preg_match('/\b(?:DATE\s*OF\s*BIRTH|PETSA\s*NG\s*KAPANGANAKAN|BIRTHDATE|BIRTH\s*DATE|KAARAWAN|DOB)\b/i', $lines[$i])) {
+                    $rawNext = trim($lines[$i + 1]);
+                    $candidates = self::extractUniversalDateCandidates($rawNext);
+                    $parsed = !empty($candidates) ? $candidates[0] : self::parseUniversalDate($rawNext);
+                    if ($parsed) {
+                        $extractedBirthday = $parsed;
+                        $rawExtractedBirthday = $rawNext;
+                        $extractedBirthdayCandidates = !empty($candidates) ? $candidates : [$parsed];
+                        $birthdayIsExplicit = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Standalone date pattern fallback (not treated as explicit DOB label if card has multiple dates)
+        if (empty($extractedBirthday)) {
+            $standaloneRaw = '';
+            if (preg_match('/\b(19\d\d|20[0-2]\d)[\-\/.](0?[1-9]|1[0-2])[\-\/.](0?[1-9]|[12]\d|3[01])\b/', $rawText, $matches)) {
+                $standaloneRaw = $matches[0];
+            } elseif (preg_match('/\b(0?[1-9]|[12]\d|3[01])[\-\/.](0?[1-9]|[12]\d|3[01])[\-\/.](19\d\d|20[0-2]\d)\b/', $rawText, $matches)) {
+                $standaloneRaw = $matches[0];
+            } elseif (preg_match('/\b([0-9]{1,2}[\s\-]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?[\s,\-]+(?:19\d\d|20[0-2]\d))\b/i', $rawText, $matches)) {
+                $standaloneRaw = $matches[1];
+            } elseif (preg_match('/\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?[\s\-]+[0-9]{1,2}[,\.\s\-]+(?:19\d\d|20[0-2]\d))\b/i', $rawText, $matches)) {
+                $standaloneRaw = $matches[1];
+            } elseif (preg_match('/\b((?:19\d\d|20[0-2]\d)[\s\-]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?[\s\-]+[0-9]{1,2})\b/i', $rawText, $matches)) {
+                $standaloneRaw = $matches[1];
+            }
+            if ($standaloneRaw !== '') {
+                $candidates = self::extractUniversalDateCandidates($standaloneRaw);
+                $parsed = !empty($candidates) ? $candidates[0] : self::parseUniversalDate($standaloneRaw);
+                if ($parsed) {
+                    $extractedBirthday = $parsed;
+                    $rawExtractedBirthday = $standaloneRaw;
+                    $extractedBirthdayCandidates = !empty($candidates) ? $candidates : [$parsed];
+                }
             }
         }
 
         // ---------------------------------------------------------------------
-        // 2. EXTRACT FULL NAME FROM OCR TEXT
-        // Intelligently locates the actual name field via keyword targeting:
-        // "Name:", "First Name:", "Given Names:", "Pangalan:", "Mga Pangalan:",
-        // "Surname:", "Last Name:", "Apelyido:", "Full Name:", etc.
-        // Handles both same-line and next-line formats, and rejects junk artifacts like "Fi RCI".
+        // 2. EXTRACT STRUCTURED NAME FIELDS FROM OCR TEXT
+        // Handles stacked labels (PhilSys), comma-separated ("LAST, FIRST MIDDLE"),
+        // and same-line / next-line layouts without losing middle names.
         // ---------------------------------------------------------------------
         $extractedName = '';
         $surname = '';
         $givenName = '';
+        $middleName = '';
 
-        // Helper to clean extracted name candidate
         $cleanNameString = function(string $str): string {
-            // Strip trailing fields that may be concatenated on the same line
-            $str = preg_replace('/\b(?:DOB|BIRTH|CRN|ID|SEX|CIVIL|STATUS|ADDRESS|KAARAWAN|DATE|DATE\s*OF\s*BIRTH|EXPIRY|VALID|NATIONALITY|CITIZENSHIP)\b.*$/i', '', $str);
-            // Retain only letters, spaces, hyphens, and commas
+            $str = preg_replace('/\b(?:DOB|BIRTH|CRN|ID|SEX|CIVIL|STATUS|ADDRESS|KAARAWAN|DATE|DATE\s*OF\s*BIRTH|PETSA|EXPIRY|VALID|NATIONALITY|CITIZENSHIP)\b.*$/i', '', $str);
             $str = preg_replace('/[^A-Za-z\s,\.\-]/', ' ', $str);
-            // Collapse whitespaces
             $str = trim(preg_replace('/\s+/', ' ', $str));
             return trim($str, " \t\n\r\0\x0B,.:-");
         };
 
-        // Regex identifying label words or junk metadata that should NEVER be considered a person's name
-        $labelOrJunkRegex = '/\b(?:GIVEN|FIRST|NAME|NAMES|PANGALAN|MGA|SURNAME|APELYIDO|LAST|MIDDLE|GITNA|GITNANG|DOB|SEX|KASARIAN|DATE|BIRTH|KAARAWAN|KAPANGANAKAN|REPUBLIC|REPUBLIKA|PILIPINAS|PHILIPPINES|PHILSYS|PHILID|LICENSE|OFFICE|DEPARTMENT)\b/i';
+        $labelOrJunkRegex = '/\b(?:GIVEN|FIRST|NAME|NAMES|PANGALAN|MGA|SURNAME|APELYIDO|LAST|MIDDLE|GITNA|GITNANG|DOB|SEX|KASARIAN|DATE|BIRTH|KAARAWAN|KAPANGANAKAN|PETSA|REPUBLIC|REPUBLIKA|PILIPINAS|PHILIPPINES|PHILSYS|PHILID|LICENSE|OFFICE|DEPARTMENT)\b/i';
 
         // A. Separate Surname / Last Name / Apelyido
-        // Supports bilingual headers like "Apelyido / Last Name" and same-line or next-line values
-        $surnameRegex = '/(?:APELYIDO\s*(?:\/|\band\b)?\s*LAST\s*NAME|LAST\s*NAME\s*(?:\/|\band\b)?\s*APELYIDO|SURNAME\s*(?:\/|\band\b)?\s*APELYIDO|APELYIDO\s*(?:\/|\band\b)?\s*SURNAME|SURNAME|APELYIDO|LAST\s*NAME)[\s:\-\.]*(?:\r?\n|\:|\-|\s)\s*([A-Za-z\s\-]{2,35})/i';
+        $surnameRegex = '/(?:APELYIDO\s*(?:\/|\band\b)?\s*LAST\s*NAME|LAST\s*NAME\s*(?:\/|\band\b)?\s*APELYIDO|SURNAME\s*(?:\/|\band\b)?\s*APELYIDO|APELYIDO\s*(?:\/|\band\b)?\s*SURNAME|SURNAME|APELYIDO|LAST\s*NAME)[\s:\-\.\/]*(?:\r?\n|\:|\-|\s)\s*([^\r\n]{2,45})/i';
         if (preg_match($surnameRegex, $rawText, $sm)) {
             $candSurname = $cleanNameString(preg_split('/[\r\n]/', trim($sm[1]))[0]);
             if (strlen($candSurname) >= 2 && !preg_match($labelOrJunkRegex, $candSurname)) {
@@ -1969,8 +2219,7 @@ class VerificationService
         }
 
         // B. Separate Given Names / First Name / Mga Pangalan
-        // Supports bilingual headers like "Mga Pangalan / Given Names" and same-line or next-line values
-        $givenRegex = '/(?:MGA\s*PANGALAN\s*(?:\/|\band\b)?\s*GIVEN\s*NAMES?|GIVEN\s*NAMES?\s*(?:\/|\band\b)?\s*MGA\s*PANGALAN|PANGALAN\s*(?:\/|\band\b)?\s*FIRST\s*NAME|FIRST\s*NAME\s*(?:\/|\band\b)?\s*PANGALAN|GIVEN\s*NAMES?|FIRST\s*NAME|MGA\s*PANGALAN)[\s:\-\.]*(?:\r?\n|\:|\-|\s)\s*([A-Za-z\s\-]{2,45})/i';
+        $givenRegex = '/(?:MGA\s*PANGALAN\s*(?:\/|\band\b)?\s*GIVEN\s*NAMES?|GIVEN\s*NAMES?\s*(?:\/|\band\b)?\s*MGA\s*PANGALAN|PANGALAN\s*(?:\/|\band\b)?\s*FIRST\s*NAME|FIRST\s*NAME\s*(?:\/|\band\b)?\s*PANGALAN|GIVEN\s*NAMES?|FIRST\s*NAME|MGA\s*PANGALAN)[\s:\-\.\/]*(?:\r?\n|\:|\-|\s)\s*([^\r\n]{2,55})/i';
         if (preg_match($givenRegex, $rawText, $gm)) {
             $candGiven = $cleanNameString(preg_split('/[\r\n]/', trim($gm[1]))[0]);
             if (strlen($candGiven) >= 2 && !preg_match($labelOrJunkRegex, $candGiven)) {
@@ -1978,15 +2227,38 @@ class VerificationService
             }
         }
 
+        // B2. Separate Middle Name / Gitnang Apelyido
+        $middleRegex = '/(?:GITNANG\s*APELYIDO\s*(?:\/|\band\b)?\s*MIDDLE\s*NAME|MIDDLE\s*NAME\s*(?:\/|\band\b)?\s*GITNANG\s*APELYIDO|GITNANG\s*APELYIDO|MIDDLE\s*NAME|MIDDLE\s*INITIAL)[\s:\-\.\/]*(?:\r?\n|\:|\-|\s)\s*([^\r\n]{1,45})/i';
+        if (preg_match($middleRegex, $rawText, $mm)) {
+            $candMiddle = $cleanNameString(preg_split('/[\r\n]/', trim($mm[1]))[0]);
+            if (strlen($candMiddle) >= 1 && !preg_match($labelOrJunkRegex, $candMiddle)) {
+                $middleName = $candMiddle;
+            }
+        }
+
+        // Line-by-line label scanner for stacked fields when inline regex did not capture all parts
+        for ($i = 0; $i < count($lines) - 1; $i++) {
+            $lineLower = strtolower(trim(preg_replace('/[^a-z\s\/]/', ' ', $lines[$i])));
+            $nextVal = $cleanNameString($lines[$i + 1]);
+            if ($nextVal === '' || preg_match($labelOrJunkRegex, $nextVal)) {
+                continue;
+            }
+            if ($surname === '' && preg_match('/\b(?:last\s*name|surname|apelyido)\b/', $lineLower) && !str_contains($lineLower, 'middle') && !str_contains($lineLower, 'gitnang')) {
+                $surname = $nextVal;
+            } elseif ($givenName === '' && preg_match('/\b(?:given\s*names?|first\s*name|mga\s*pangalan)\b/', $lineLower)) {
+                $givenName = $nextVal;
+            } elseif ($middleName === '' && preg_match('/\b(?:middle\s*name|gitnang\s*apelyido|middle\s*initial)\b/', $lineLower)) {
+                $middleName = $nextVal;
+            }
+        }
+
         if (!empty($givenName) && !empty($surname)) {
-            $extractedName = $givenName . ' ' . $surname;
+            $extractedName = trim(implode(' ', array_filter([$givenName, $middleName, $surname])));
         }
 
         // C. Target combined Name / Full Name / Pangalan
-        // Handles: "Name: Lara Janelle Lucero", "Pangalan: Lara Janelle Lucero",
-        // "Pangalan / Name: Lara Janelle Lucero", "Given Names: Lara Janelle Lucero"
         if (empty($extractedName)) {
-            $nameFieldPattern = '/(?:PANGALAN\s*(?:\/|\band\b)?\s*(?:FULL\s*)?NAME|(?:FULL\s*)?NAME\s*(?:\/|\band\b)?\s*PANGALAN|FULL\s*NAME|CARDHOLDER(?:\'S)?\s*NAME|BEARER|STUDENT\s*NAME|PANGALAN|NAME)[\s:\-\.]*(?:\r?\n|\:|\-|\s)\s*([A-Za-z\s,\.\-]{3,60})/i';
+            $nameFieldPattern = '/(?:PANGALAN\s*(?:\/|\band\b)?\s*(?:FULL\s*)?NAME|(?:FULL\s*)?NAME\s*(?:\/|\band\b)?\s*PANGALAN|FULL\s*NAME|CARDHOLDER(?:\'S)?\s*NAME|BEARER|STUDENT\s*NAME|PANGALAN|NAME)[\s:\-\.\/]*(?:\r?\n|\:|\-|\s)\s*([A-Za-z\s,\.\-]{3,65})/i';
             if (preg_match_all($nameFieldPattern, $rawText, $allMatches, PREG_SET_ORDER)) {
                 foreach ($allMatches as $match) {
                     $cand = $cleanNameString(preg_split('/[\r\n]/', trim($match[1]))[0]);
@@ -2002,42 +2274,20 @@ class VerificationService
             }
         }
 
-        // D. Line-by-Line Keyword Scanner (for multiline layouts where label and value are on separate lines)
-        if (empty($extractedName)) {
-            $nameKeywords = ['name', 'full name', 'first name', 'given names', 'given name', 'pangalan', 'mga pangalan', 'cardholder'];
-            for ($i = 0; $i < count($lines); $i++) {
-                $line = trim($lines[$i]);
-                $cleanLine = strtolower(trim(preg_replace('/[^a-z\s]/', ' ', $line)));
-
-                $isLabelLine = false;
-                foreach ($nameKeywords as $kw) {
-                    if (str_starts_with($cleanLine, $kw) || $cleanLine === $kw || str_contains($cleanLine, $kw)) {
-                        $isLabelLine = true;
-                        break;
-                    }
-                }
-
-                if ($isLabelLine && isset($lines[$i + 1])) {
-                    $nextLine = $cleanNameString($lines[$i + 1]);
-                    if (
-                        strlen($nextLine) >= 3 &&
-                        preg_match('/^[A-Za-z\s,\.\-]+$/', $nextLine) &&
-                        !preg_match('/\b(?:republic|philippines|department|office|kaarawan|kapanganakan|birth|dob|sex|civil|date)\b/i', $nextLine)
-                    ) {
-                        $extractedName = $nextLine;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // E. Look for "LASTNAME, FIRSTNAME" format on any line
-        if (empty($extractedName)) {
+        // D. Look for "LASTNAME, FIRSTNAME [MIDDLENAME]" format on any line (Driver's License / UMID / PRC)
+        if (empty($extractedName) || ($surname === '' && $givenName === '')) {
             foreach ($lines as $line) {
-                if (str_contains($line, ',') && preg_match('/^[A-Za-z\s]{2,},\s*[A-Za-z\s]{2,}$/', trim($line))) {
+                if (str_contains($line, ',') && preg_match('/^[A-Za-z\s\-]{2,},\s*[A-Za-z\s\.\-]{2,}$/', trim($line))) {
                     $cand = $cleanNameString($line);
-                    if (strlen($cand) >= 5 && !preg_match('/\b(?:republic|philippines|department|license)\b/i', $cand)) {
-                        $extractedName = $cand;
+                    if (strlen($cand) >= 5 && !preg_match($labelOrJunkRegex, $cand)) {
+                        $commaParts = array_map('trim', explode(',', $cand, 2));
+                        if (count($commaParts) === 2 && $commaParts[0] !== '' && $commaParts[1] !== '') {
+                            if ($surname === '') $surname = $commaParts[0];
+                            if ($givenName === '') $givenName = $commaParts[1];
+                        }
+                        if ($extractedName === '') {
+                            $extractedName = trim($commaParts[1] . ' ' . $commaParts[0]);
+                        }
                         break;
                     }
                 }
@@ -2045,11 +2295,20 @@ class VerificationService
         }
 
         // F. Cross-Reference with Registered Account Name via Aggressive Sanitization & Substring Search
-        if ($account !== null && !empty($account['name'])) {
-            $accountName = trim((string)$account['name']);
-            $aggCheck = self::matchNameAggressively($accountName, $rawText, $extractedName, 60.0);
-            if ($aggCheck['matched']) {
-                $extractedName = $accountName;
+        if ($account !== null) {
+            $accountName = trim((string)($account['name'] ?? ($account['full_name'] ?? '')));
+            if ($accountName === '') {
+                $accountName = trim(implode(' ', array_filter([
+                    trim((string)($account['first_name'] ?? '')),
+                    trim((string)($account['middle_name'] ?? '')),
+                    trim((string)($account['last_name'] ?? ''))
+                ], fn($v) => $v !== '')));
+            }
+            if ($accountName !== '') {
+                $aggCheck = self::matchNameAggressively($accountName, $rawText, $extractedName, 60.0);
+                if ($aggCheck['matched']) {
+                    $extractedName = $accountName;
+                }
             }
         }
 
@@ -2057,11 +2316,13 @@ class VerificationService
         if (empty($extractedName)) {
             $blacklist = [
                 'republic', 'philippines', 'department', 'commission', 'government',
-                'license', 'driver', 'passport', 'national', 'card', 'identity',
-                'student', 'university', 'expiry', 'valid', 'signature', 'office',
-                'republika', 'pilipinas', 'statistics', 'authority', 'philsys', 'philid',
-                'unified', 'multipurpose', 'social', 'security', 'system', 'postal',
-                'elections', 'insurance', 'corporation', 'professional', 'regulation'
+                'license', 'driver', 'passport', 'national', 'card', 'identity', 'identification',
+                'student', 'university', 'expiry', 'valid', 'signature', 'office', 'transportation',
+                'republika', 'pilipinas', 'pambansang', 'pagkakakilanlan', 'statistics', 'authority',
+                'philsys', 'philid', 'digital', 'unified', 'multipurpose', 'social', 'security',
+                'system', 'postal', 'elections', 'insurance', 'corporation', 'professional',
+                'regulation', 'apelyido', 'pangalan', 'gitnang', 'kapanganakan', 'tirahan', 'kasarian',
+                'philhealth', 'pagibig', 'land', 'address', 'number'
             ];
 
             foreach ($lines as $line) {
@@ -2103,7 +2364,13 @@ class VerificationService
 
         return [
             'full_name' => $extractedName,
+            'first_name' => $givenName,
+            'middle_name' => $middleName,
+            'last_name' => $surname,
             'birthday' => $extractedBirthday,
+            'raw_birthday' => $rawExtractedBirthday,
+            'birthday_candidates' => $extractedBirthdayCandidates,
+            'birthday_is_explicit' => $birthdayIsExplicit,
             'id_number' => $idNumber,
             'id_type' => $idType,
             'raw_text' => $rawText
@@ -2169,7 +2436,7 @@ class VerificationService
      */
     public static function normalizeNameForMatching(string $name): string
     {
-        $str = mb_strtolower(trim($name), 'UTF-8');
+        $str = mb_strtolower(mb_strtoupper(trim($name), 'UTF-8'), 'UTF-8');
 
         if (function_exists('transliterator_transliterate')) {
             $trans = transliterator_transliterate('Any-Latin; Latin-ASCII; Lower()', $str);
@@ -2177,6 +2444,16 @@ class VerificationService
                 $str = $trans;
             }
         }
+
+        // Deterministic ASCII folding fallback for accented Philippine/Spanish letters (e.g., ñ -> n)
+        $str = strtr($str, [
+            'ñ' => 'n', 'á' => 'a', 'à' => 'a', 'â' => 'a', 'ä' => 'a', 'ã' => 'a',
+            'é' => 'e', 'è' => 'e', 'ê' => 'e', 'ë' => 'e',
+            'í' => 'i', 'ì' => 'i', 'î' => 'i', 'ï' => 'i',
+            'ó' => 'o', 'ò' => 'o', 'ô' => 'o', 'ö' => 'o', 'õ' => 'o',
+            'ú' => 'u', 'ù' => 'u', 'û' => 'u', 'ü' => 'u',
+            'ç' => 'c',
+        ]);
 
         // Strip honorific / professional titles (with optional trailing period or word boundary)
         $titles = [
@@ -2227,11 +2504,150 @@ class VerificationService
      *   matched_text?: string
      * }
      */
+    /**
+     * Tokenize a personal name into normalized lowercase alphanumeric word tokens.
+     */
+    private static function tokenizeNameWords(string $name): array
+    {
+        $norm = self::normalizeNameForMatching($name);
+        if ($norm === '') {
+            return [];
+        }
+        $parts = array_values(array_filter(explode(' ', $norm), fn($t) => $t !== ''));
+        return $parts;
+    }
+
+    /**
+     * Compare two normalized name tokens with OCR character-confusion & 1-char typo tolerance.
+     */
+    private static function tokensMatchWithOcrTolerance(string $tokA, string $tokB): bool
+    {
+        if ($tokA === '' || $tokB === '') {
+            return false;
+        }
+        if ($tokA === $tokB) {
+            return true;
+        }
+
+        $confMap = ['1' => 'l', '|' => 'l', '0' => 'o', '5' => 's', '2' => 'z', '4' => 'a', '8' => 'b', '6' => 'g'];
+        $cleanA = strtr($tokA, $confMap);
+        $cleanB = strtr($tokB, $confMap);
+        if ($cleanA === $cleanB) {
+            return true;
+        }
+
+        $minLen = min(strlen($cleanA), strlen($cleanB));
+        if ($minLen >= 5 && levenshtein($cleanA, $cleanB) <= 1) {
+            return true;
+        }
+        if ($minLen >= 8 && levenshtein($cleanA, $cleanB) <= 2) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Check whether all core account name tokens appear in a pool of ID name tokens
+     * (order-independent, middle-name/initial-tolerant).
+     */
+    private static function evaluateCoreTokensAgainstPool(
+        array $dbTokens,
+        array $idPool,
+        bool $idExplicitlyOmittedMiddle = false,
+        bool $allowInternalOmissionIfNoConflict = false
+    ): float {
+        $idPool = array_values(array_unique(array_filter($idPool, static fn($t) => $t !== '')));
+        if (empty($dbTokens) || empty($idPool)) {
+            return 0.0;
+        }
+
+        // Remove common suffixes from end if not present in pool
+        $suffixes = ['jr', 'sr', 'ii', 'iii', 'iv', 'v'];
+        $coreDbTokens = $dbTokens;
+        if (count($coreDbTokens) > 2 && in_array(end($coreDbTokens), $suffixes, true)) {
+            $suf = end($coreDbTokens);
+            $hasSuf = false;
+            foreach ($idPool as $it) {
+                if ($it === $suf) {
+                    $hasSuf = true;
+                    break;
+                }
+            }
+            if (!$hasSuf) {
+                array_pop($coreDbTokens);
+            }
+        }
+
+        $matchedCount = 0;
+        $totalCore = count($coreDbTokens);
+        $usedPoolIndices = [];
+        $missingInternalTokens = [];
+
+        foreach ($coreDbTokens as $idx => $dbTok) {
+            $isInternalMiddle = ($idx > 0 && $idx < $totalCore - 1);
+            $matchedTok = false;
+
+            foreach ($idPool as $pIdx => $idTok) {
+                if (self::tokensMatchWithOcrTolerance($dbTok, $idTok)) {
+                    $matchedTok = true;
+                    $usedPoolIndices[$pIdx] = true;
+                    break;
+                }
+                // Tolerate middle initial vs full middle name on internal tokens
+                if ($isInternalMiddle) {
+                    if (strlen($dbTok) === 1 && str_starts_with($idTok, $dbTok)) {
+                        $matchedTok = true;
+                        $usedPoolIndices[$pIdx] = true;
+                        break;
+                    }
+                    if (strlen($idTok) === 1 && str_starts_with($dbTok, $idTok)) {
+                        $matchedTok = true;
+                        $usedPoolIndices[$pIdx] = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!$matchedTok && $isInternalMiddle) {
+                if (strlen($dbTok) === 1) {
+                    continue;
+                }
+                if ($idExplicitlyOmittedMiddle || $allowInternalOmissionIfNoConflict) {
+                    $missingInternalTokens[] = $dbTok;
+                    continue;
+                }
+            }
+
+            if (!$matchedTok) {
+                return 0.0;
+            }
+            $matchedCount++;
+        }
+
+        if (!empty($missingInternalTokens)) {
+            // Only skip omitted internal DB token(s) if no conflicting leftover token exists in the isolated ID name pool
+            $hasConflictingPoolToken = false;
+            foreach ($idPool as $pIdx => $idTok) {
+                if (!isset($usedPoolIndices[$pIdx])) {
+                    $hasConflictingPoolToken = true;
+                    break;
+                }
+            }
+            if ($hasConflictingPoolToken) {
+                return 0.0;
+            }
+        }
+
+        return $matchedCount > 0 ? 100.0 : 0.0;
+    }
+
     public static function matchNameAggressively(
         string $dbName,
         string $rawOcrText,
         string $extractedName = '',
-        float $threshold = 60.0
+        float $threshold = 60.0,
+        array $structuredExtracted = []
     ): array {
         $dbName = trim($dbName);
         if ($dbName === '') {
@@ -2243,10 +2659,10 @@ class VerificationService
             ];
         }
 
-        // 1. Aggressive Sanitization: strip all non-alphabetical characters, punctuation, and spaces; lowercase
-        $sanitizedDb = preg_replace('/[^a-z]/', '', strtolower($dbName));
-        $sanitizedOcr = preg_replace('/[^a-z]/', '', strtolower($rawOcrText));
-        $sanitizedExt = preg_replace('/[^a-z]/', '', strtolower($extractedName));
+        // 1. Aggressive Sanitization: strip diacritics, titles, punctuation, hyphens, spaces; lowercase uniformly
+        $sanitizedDb = str_replace(' ', '', self::normalizeNameForMatching($dbName));
+        $sanitizedOcr = str_replace(' ', '', self::normalizeNameForMatching($rawOcrText));
+        $sanitizedExt = str_replace(' ', '', self::normalizeNameForMatching($extractedName));
 
         if ($sanitizedDb === '') {
             return [
@@ -2257,7 +2673,35 @@ class VerificationService
             ];
         }
 
-        // 2. Contiguous Substring Search:
+        // 2. Order-Independent, Middle-Name-Tolerant Token Matching on Structured ID Name Fields
+        $dbTokens = self::tokenizeNameWords($dbName);
+        $structuredFirst = trim((string)($structuredExtracted['first_name'] ?? ''));
+        $structuredMiddle = trim((string)($structuredExtracted['middle_name'] ?? ''));
+        $structuredLast = trim((string)($structuredExtracted['last_name'] ?? ''));
+
+        $structuredCombo = trim(implode(' ', array_filter([
+            $structuredFirst,
+            $structuredMiddle,
+            $structuredLast,
+            $extractedName
+        ], fn($v) => $v !== '')));
+
+        if ($structuredCombo !== '' && !empty($dbTokens)) {
+            $idStructuredTokens = self::tokenizeNameWords($structuredCombo);
+            $idOmittedMiddle = ($structuredFirst !== '' && $structuredLast !== '' && $structuredMiddle === '' && count(self::tokenizeNameWords($extractedName)) <= count(self::tokenizeNameWords($structuredFirst . ' ' . $structuredLast)));
+            $tokenScore = self::evaluateCoreTokensAgainstPool($dbTokens, $idStructuredTokens, $idOmittedMiddle, true);
+            if ($tokenScore >= 90.0) {
+                return [
+                    'matched' => true,
+                    'score' => $tokenScore,
+                    'method' => 'structured_token_match',
+                    'sanitized_db' => $sanitizedDb,
+                    'matched_text' => $structuredCombo
+                ];
+            }
+        }
+
+        // 3. Contiguous Substring Search:
         // Check if sanitized database name exists as a contiguous substring within the sanitized OCR text block
         if ($sanitizedOcr !== '' && str_contains($sanitizedOcr, $sanitizedDb)) {
             return [
@@ -2279,7 +2723,6 @@ class VerificationService
         }
 
         // Check token permutations (e.g. "LUCERO, LARA JANELLE" vs "Lara Janelle Lucero")
-        $dbTokens = array_values(array_filter(explode(' ', strtolower(preg_replace('/[^a-z\s]/', ' ', $dbName)))));
         if (count($dbTokens) >= 2) {
             $lastToken = end($dbTokens);
             $otherTokens = array_slice($dbTokens, 0, count($dbTokens) - 1);
@@ -2303,11 +2746,11 @@ class VerificationService
             }
         }
 
-        // 3. Fallback: Highly Forgiving Fuzzy Match (>= 60% threshold)
+        // 4. Fallback: Combined Field Lines + Full OCR Token Pool + Forgiving Fuzzy Match (>= 60% threshold)
         // Extract specific lines of text following keywords like "Name:", "First Name:", "Given Names:", "Pangalan:", etc.
         $targetLines = [];
         $kwPatterns = [
-            '/(?:NAME|FULL\s*NAME|FIRST\s*NAME|GIVEN\s*NAMES?|PANGALAN|MGA\s*PANGALAN|SURNAME|LAST\s*NAME|APELYIDO|CARDHOLDER(?:\'S)?\s*NAME)[\s:\-\.\/]*\n?\s*([^\r\n]+)/i',
+            '/(?:NAME|FULL\s*NAME|FIRST\s*NAME|GIVEN\s*NAMES?|PANGALAN|MGA\s*PANGALAN|SURNAME|LAST\s*NAME|APELYIDO|MIDDLE\s*NAME|GITNANG\s*APELYIDO|CARDHOLDER(?:\'S)?\s*NAME)[\s:\-\.\/]*\r?\n?\s*([^\r\n]+)/i',
         ];
         foreach ($kwPatterns as $pat) {
             if (preg_match_all($pat, $rawOcrText, $kMatches, PREG_SET_ORDER)) {
@@ -2321,7 +2764,7 @@ class VerificationService
         }
 
         $lines = array_map('trim', explode("\n", str_replace(["\r\n", "\r"], "\n", $rawOcrText)));
-        $nameKeywords = ['name', 'first name', 'given names', 'given name', 'pangalan', 'mga pangalan', 'full name', 'surname', 'last name', 'apelyido'];
+        $nameKeywords = ['name', 'first name', 'given names', 'given name', 'pangalan', 'mga pangalan', 'full name', 'surname', 'last name', 'apelyido', 'middle name', 'gitnang apelyido'];
         for ($i = 0; $i < count($lines); $i++) {
             $cleanL = strtolower(preg_replace('/[^a-z\s]/', ' ', $lines[$i]));
             foreach ($nameKeywords as $kw) {
@@ -2337,6 +2780,69 @@ class VerificationService
         if (!empty($extractedName)) {
             $targetLines[] = $extractedName;
         }
+        if ($structuredCombo !== '') {
+            $targetLines[] = $structuredCombo;
+        }
+
+        // Combined token check across all detected name lines AND full raw OCR text
+        // (Handles PhilSys/vertical IDs where Last Name, Given Names, Middle Name sit on separate lines)
+        if (!empty($dbTokens)) {
+            $combinedFieldText = implode(' ', array_unique($targetLines));
+            if ($combinedFieldText !== '') {
+                $combinedFieldTokens = self::tokenizeNameWords($combinedFieldText);
+                if (self::evaluateCoreTokensAgainstPool($dbTokens, $combinedFieldTokens, false, true) >= 90.0) {
+                    return [
+                        'matched' => true,
+                        'score' => 100.0,
+                        'method' => 'combined_field_tokens',
+                        'sanitized_db' => $sanitizedDb,
+                        'matched_text' => $combinedFieldText
+                    ];
+                }
+            }
+
+            // Full OCR token check (only matches if ALL required core account tokens exist in OCR words)
+            $rawTokens = self::tokenizeNameWords($rawOcrText);
+            if (!empty($rawTokens)) {
+                $expandedRawTokens = $rawTokens;
+                $rawCount = count($rawTokens);
+                // Recover single space-split OCR tokens (e.g., "LU CERO" -> "lucero")
+                for ($ri = 0; $ri < $rawCount - 1; $ri++) {
+                    $mergedPair = $rawTokens[$ri] . $rawTokens[$ri + 1];
+                    if (strlen($mergedPair) >= 4) {
+                        foreach ($dbTokens as $dt) {
+                            if (strlen($dt) >= 4 && self::tokensMatchWithOcrTolerance($dt, $mergedPair)) {
+                                $expandedRawTokens[] = $mergedPair;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Recover adjacent merged OCR tokens (e.g., "LARAJANELLE" -> "lara", "janelle")
+                $dbCount = count($dbTokens);
+                for ($di = 0; $di < $dbCount - 1; $di++) {
+                    $dbPair = $dbTokens[$di] . $dbTokens[$di + 1];
+                    if (strlen($dbPair) >= 6) {
+                        foreach ($rawTokens as $rt) {
+                            if (strlen($rt) >= 6 && str_contains($rt, $dbPair)) {
+                                $expandedRawTokens[] = $dbTokens[$di];
+                                $expandedRawTokens[] = $dbTokens[$di + 1];
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (self::evaluateCoreTokensAgainstPool($dbTokens, $expandedRawTokens, false) >= 90.0) {
+                    return [
+                        'matched' => true,
+                        'score' => 95.0,
+                        'method' => 'ocr_token_pool',
+                        'sanitized_db' => $sanitizedDb,
+                        'matched_text' => $extractedName ?: $combinedFieldText
+                    ];
+                }
+            }
+        }
 
         $bestScore = 0.0;
         $matched = false;
@@ -2346,20 +2852,60 @@ class VerificationService
             $cleanTarget = preg_replace('/[^a-z]/', '', strtolower($tLine));
             if (strlen($cleanTarget) < 2) continue;
 
-            // Reject candidate if first name is completely distinct (e.g. Pedro vs Juan)
-            if (!empty($dbTokens)) {
-                $tTokens = array_values(array_filter(explode(' ', strtolower(preg_replace('/[^a-z\s]/', ' ', $tLine)))));
-                if (!empty($tTokens)) {
-                    $firstDb = $dbTokens[0];
-                    $hasFirstNameSimilarity = false;
-                    foreach ($tTokens as $tt) {
-                        similar_text($firstDb, $tt, $firstSim);
-                        if ($firstSim >= 50.0) {
-                            $hasFirstNameSimilarity = true;
+            // Enforce BOTH First Name AND Surname token verification so shared first names with different surnames never pass
+            if (count($dbTokens) >= 2) {
+                $tTokens = self::tokenizeNameWords($tLine);
+                if (empty($tTokens)) {
+                    continue;
+                }
+
+                $firstDb = $dbTokens[0];
+                $lastDb = end($dbTokens);
+                $hasFirstMatch = false;
+                $hasLastMatch = false;
+
+                foreach ($tTokens as $tt) {
+                    if (self::tokensMatchWithOcrTolerance($firstDb, $tt)) {
+                        $hasFirstMatch = true;
+                    }
+                    if (self::tokensMatchWithOcrTolerance($lastDb, $tt)) {
+                        $hasLastMatch = true;
+                    }
+                }
+
+                if (!$hasFirstMatch || !$hasLastMatch) {
+                    continue;
+                }
+
+                if (self::evaluateCoreTokensAgainstPool($dbTokens, $tTokens, false, true) >= 90.0) {
+                    $matched = true;
+                    $bestScore = max($bestScore, 95.0);
+                    $matchedText = $tLine;
+                    break;
+                }
+
+                // Prevent different internal names (e.g. "Lara Marie Lucero" vs "Lara Janelle Lucero") from passing raw string percentages
+                if (count($dbTokens) >= 3 && count($tTokens) >= 3) {
+                    $conflictingMiddle = false;
+                    $totalDbTok = count($dbTokens);
+                    for ($di = 1; $di < $totalDbTok - 1; $di++) {
+                        $dbMid = $dbTokens[$di];
+                        if (strlen($dbMid) <= 1) continue;
+                        $bestMidSim = 0.0;
+                        foreach ($tTokens as $tt) {
+                            if (self::tokensMatchWithOcrTolerance($dbMid, $tt)) {
+                                $bestMidSim = 100.0;
+                                break;
+                            }
+                            similar_text($dbMid, $tt, $pctMid);
+                            if ($pctMid > $bestMidSim) $bestMidSim = $pctMid;
+                        }
+                        if ($bestMidSim < 60.0) {
+                            $conflictingMiddle = true;
                             break;
                         }
                     }
-                    if (!$hasFirstNameSimilarity) {
+                    if ($conflictingMiddle) {
                         continue;
                     }
                 }
@@ -2523,25 +3069,193 @@ class VerificationService
     }
 
     /**
+     * Normalize month name/abbreviation (with optional OCR period) to 1..12.
+     */
+    private static function mapMonthTokenToNumber(string $monthToken): ?int
+    {
+        $clean = strtolower(rtrim(trim($monthToken), '.'));
+        $map = [
+            'jan' => 1, 'january' => 1,
+            'feb' => 2, 'february' => 2,
+            'mar' => 3, 'march' => 3,
+            'apr' => 4, 'april' => 4,
+            'may' => 5,
+            'jun' => 6, 'june' => 6,
+            'jul' => 7, 'july' => 7,
+            'aug' => 8, 'august' => 8,
+            'sep' => 9, 'sept' => 9, 'september' => 9,
+            'oct' => 10, 'october' => 10,
+            'nov' => 11, 'november' => 11,
+            'dec' => 12, 'december' => 12,
+        ];
+        if (isset($map[$clean])) {
+            return $map[$clean];
+        }
+        $len = strlen($clean);
+        if ($len >= 5 && preg_match('/^[a-z]+$/', $clean)) {
+            $fullMonths = [
+                1 => 'january', 2 => 'february', 3 => 'march', 4 => 'april',
+                8 => 'august', 9 => 'september', 10 => 'october',
+                11 => 'november', 12 => 'december',
+            ];
+            $maxDist = $len >= 7 ? 2 : 1;
+            $bestNum = null;
+            $bestDist = PHP_INT_MAX;
+            $tie = false;
+            foreach ($fullMonths as $num => $full) {
+                if (abs(strlen($full) - $len) > 1) {
+                    continue;
+                }
+                $d = levenshtein($clean, $full);
+                if ($d <= $maxDist) {
+                    if ($d < $bestDist) {
+                        $bestDist = $d;
+                        $bestNum = $num;
+                        $tie = false;
+                    } elseif ($d === $bestDist) {
+                        $tie = true;
+                    }
+                }
+            }
+            if (!$tie && $bestNum !== null) {
+                return $bestNum;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Clean raw date text before format matching.
+     */
+    private static function cleanDateInput(string $dateStr): string
+    {
+        $raw = trim($dateStr);
+        if ($raw === '' || $raw === '0000-00-00' || strtolower($raw) === 'none' || strtolower($raw) === 'missing') {
+            return '';
+        }
+        $cleaned = preg_replace('/^(?:petsa\s*ng\s*kapanganakan(?:\s*\/\s*date\s*of\s*birth)?|date\s*of\s*birth(?:\s*\/\s*petsa\s*ng\s*kapanganakan)?|kapanganakan|birthdate|birth\s*date|dob|kaarawan)[\s:\-\.\/]*/i', '', $raw);
+        $cleaned = preg_replace('/(?:T|\s+)\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+\-]\d{2}:?\d{2})?$/i', '', (string)$cleaned);
+        $cleaned = trim((string)$cleaned, " \t\n\r\0\x0B,.:-");
+        $cleaned = preg_replace('/\s+/', ' ', $cleaned);
+        return (string)$cleaned;
+    }
+
+    /**
+     * Return valid YYYY-MM-DD interpretations for a date string.
+     * Unambiguous ISO/month-name dates always produce a single exact YYYY-MM-DD (never swap month & day).
+     * Numeric NN/NN/YYYY dates with both parts <= 12 return [m/d/Y, d/m/Y] so Philippine DD/MM and MM/DD cards both normalize.
+     *
+     * @return string[]
+     */
+    public static function extractUniversalDateCandidates(string $dateStr): array
+    {
+        $cleaned = self::cleanDateInput($dateStr);
+        if ($cleaned === '') {
+            return [];
+        }
+
+        $maxYear = (int)date('Y') + 1;
+
+        // 1. Unambiguous YYYY[-/.]M[-/.]D
+        if (preg_match('/^(19\d\d|20[0-2]\d)\s*[-\/\.]\s*(\d{1,2})\s*[-\/\.]\s*(\d{1,2})$/', $cleaned, $m)) {
+            $y = (int)$m[1];
+            $mo = (int)$m[2];
+            $d = (int)$m[3];
+            if ($y >= 1900 && $y <= $maxYear && checkdate($mo, $d, $y)) {
+                return [sprintf('%04d-%02d-%02d', $y, $mo, $d)];
+            }
+            return [];
+        }
+
+        // 2. Unambiguous MonthName D[,] YYYY (e.g. "JANUARY 8, 2006", "Jan. 8, 2006", "Jan-08-2006")
+        if (preg_match('/^([A-Za-z]{3,12}\.?)[\s\-]+(\d{1,2})[\s,\.\-]+(19\d\d|20[0-2]\d)$/', $cleaned, $m)) {
+            $mo = self::mapMonthTokenToNumber($m[1]);
+            $d = (int)$m[2];
+            $y = (int)$m[3];
+            if ($mo !== null && $y >= 1900 && $y <= $maxYear && checkdate($mo, $d, $y)) {
+                return [sprintf('%04d-%02d-%02d', $y, $mo, $d)];
+            }
+            return [];
+        }
+
+        // 3. Unambiguous D MonthName[,] YYYY (e.g. "08 JAN 2006", "8 January 2006", "08-JAN-2006")
+        if (preg_match('/^(\d{1,2})[\s\-\/\.]+([A-Za-z]{3,12}\.?)[\s,\-\/\.]+(19\d\d|20[0-2]\d)$/', $cleaned, $m)) {
+            $d = (int)$m[1];
+            $mo = self::mapMonthTokenToNumber($m[2]);
+            $y = (int)$m[3];
+            if ($mo !== null && $y >= 1900 && $y <= $maxYear && checkdate($mo, $d, $y)) {
+                return [sprintf('%04d-%02d-%02d', $y, $mo, $d)];
+            }
+            return [];
+        }
+
+        // 4. Unambiguous YYYY MonthName D (e.g. "2006 JAN 08")
+        if (preg_match('/^(19\d\d|20[0-2]\d)[\s\-\/\.]+([A-Za-z]{3,12}\.?)[\s\-\/\.]+(\d{1,2})$/', $cleaned, $m)) {
+            $y = (int)$m[1];
+            $mo = self::mapMonthTokenToNumber($m[2]);
+            $d = (int)$m[3];
+            if ($mo !== null && $y >= 1900 && $y <= $maxYear && checkdate($mo, $d, $y)) {
+                return [sprintf('%04d-%02d-%02d', $y, $mo, $d)];
+            }
+            return [];
+        }
+
+        // 5. Compact YYYYMMDD
+        if (preg_match('/^(19\d\d|20[0-2]\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/', $cleaned, $m)) {
+            $y = (int)$m[1];
+            $mo = (int)$m[2];
+            $d = (int)$m[3];
+            if (checkdate($mo, $d, $y)) {
+                return [sprintf('%04d-%02d-%02d', $y, $mo, $d)];
+            }
+            return [];
+        }
+
+        // 6. Numeric NN[-/.]NN[-/.]YYYY (respects MM/DD/YYYY first, adds DD/MM/YYYY only when ambiguous)
+        if (preg_match('/^(\d{1,2})\s*([-\/\.])\s*(\d{1,2})\s*[-\/\.]\s*(19\d\d|20[0-2]\d)$/', $cleaned, $m)) {
+            $p1 = (int)$m[1];
+            $sep = $m[2];
+            $p2 = (int)$m[3];
+            $y = (int)$m[4];
+            if ($y < 1900 || $y > $maxYear) {
+                return [];
+            }
+            $candidates = [];
+            $pairs = ($sep === '-') ? [[$p2, $p1], [$p1, $p2]] : [[$p1, $p2], [$p2, $p1]];
+            foreach ($pairs as [$mo, $d]) {
+                if (checkdate($mo, $d, $y)) {
+                    $iso = sprintf('%04d-%02d-%02d', $y, $mo, $d);
+                    if (!in_array($iso, $candidates, true)) {
+                        $candidates[] = $iso;
+                    }
+                }
+            }
+            return $candidates;
+        }
+
+        return [];
+    }
+
+    /**
      * Universal Date Format Parser for Birthday:
-     * Parses diverse date representations (e.g. "01/08/2006", "January 08, 2006", "2006-01-08")
-     * into a standardized Y-m-d format via PHP's strtotime() and DateTime class.
+     * Parses diverse date representations (e.g. "01/08/2006", "January 8, 2006", "08 JAN 2006", "2006-01-08")
+     * into standardized Y-m-d format without unexpectedly swapping unambiguous month/day values.
      *
      * @param string $dateStr
      * @return string|null Standardized date in 'Y-m-d' format, or null if invalid
      */
     public static function parseUniversalDate(string $dateStr): ?string
     {
-        $raw = trim($dateStr);
-        if ($raw === '' || $raw === '0000-00-00' || strtolower($raw) === 'none' || strtolower($raw) === 'missing') {
+        $candidates = self::extractUniversalDateCandidates($dateStr);
+        if (!empty($candidates)) {
+            return $candidates[0];
+        }
+
+        $cleaned = self::cleanDateInput($dateStr);
+        if ($cleaned === '') {
             return null;
         }
 
-        // Clean out typical OCR header labels
-        $cleaned = preg_replace('/^(?:dob|date\s*of\s*birth|birth\s*date|kaarawan)[\s:\-\.]+/i', '', $raw);
-        $cleaned = trim($cleaned, " \t\n\r\0\x0B,.:-");
-
-        // 1. Pass through PHP's strtotime()
         $ts = strtotime($cleaned);
         if ($ts !== false && $ts > 0) {
             $year = (int)date('Y', $ts);
@@ -2550,68 +3264,40 @@ class VerificationService
             }
         }
 
-        // 2. Pass through DateTime with common templates
-        $formats = [
-            'Y-m-d', 'Y/m/d', 'Y.m.d',
-            'm/d/Y', 'm-d-Y', 'm.d.Y',
-            'd/m/Y', 'd-m-Y', 'd.m.Y',
-            'F j, Y', 'F d, Y', 'M j, Y', 'M d, Y',
-            'j F Y', 'd F Y', 'j M Y', 'd M Y',
-            'F j Y', 'F d Y', 'M j Y', 'M d Y',
-            'j-M-Y', 'd-M-Y', 'j/M/Y', 'd/M/Y',
-            'Y-M-d', 'Y-M-j', 'Y/M/d', 'Y/M/j',
-            'Ymd'
-        ];
-
-        foreach ($formats as $fmt) {
-            $dt = DateTime::createFromFormat('!' . $fmt, $cleaned);
-            if ($dt !== false) {
-                $year = (int)$dt->format('Y');
-                if ($year >= 1900 && $year <= (int)date('Y') + 1) {
-                    return $dt->format('Y-m-d');
-                }
-            }
-        }
-
         return null;
     }
 
     /**
      * Compare extracted ID text against registered Account Information in the database
-     * using smart name normalization, fuzzy matching, and universal birthday parsing.
-     *
-     * 1. Smart Name Normalization & Fuzzy Matching:
-     *    - Converts both strings to lowercase, strips titles, punctuation, and extra whitespace.
-     *    - Evaluates similarity via similar_text(), levenshtein(), and token permutations with an 80% threshold.
-     * 2. Universal Date Format Parsing for Birthday:
-     *    - Converts both database birthday and OCR birthday to standardized Y-m-d format.
-     *    - Equates "01/08/2006", "January 08, 2006", and "2006-01-08".
-     *
-     * @param array $extracted Data extracted from OCR
-     * @param array $account User record from database ('name', 'birthday', etc.)
-     * @return array{
-     *   match: bool,
-     *   reason: string,
-     *   extracted_name: string,
-     *   name_matched: bool,
-     *   birthday_matched: bool,
-     *   notes: string,
-     *   name_similarity?: float,
-     *   standardized_db_birthday?: string,
-     *   standardized_id_birthday?: string
-     * }
+     * using order-independent, middle-name-tolerant token matching and normalized YYYY-MM-DD birthday comparison.
      */
     public static function compareIdTextWithAccount(array $extracted, array $account): array
     {
-        $dbName = trim((string)($account['name'] ?? ''));
-        $dbBirthday = trim((string)($account['birthday'] ?? ''));
+        $dbName = trim((string)($account['name'] ?? ($account['full_name'] ?? '')));
+        if ($dbName === '') {
+            $dbName = trim(implode(' ', array_filter([
+                trim((string)($account['first_name'] ?? '')),
+                trim((string)($account['middle_name'] ?? '')),
+                trim((string)($account['last_name'] ?? ''))
+            ], fn($v) => $v !== '')));
+        }
 
-        // 1. Evaluate Full Name Match with Aggressive Sanitization, Substring Search, & Forgiving Fuzzy Matching
+        $dbBirthday = '';
+        foreach (['birthday', 'birthdate', 'dob', 'birth_date'] as $bCol) {
+            if (!empty($account[$bCol])) {
+                $dbBirthday = trim((string)$account[$bCol]);
+                break;
+            }
+        }
+
+        $extFirst = trim((string)($extracted['first_name'] ?? ''));
+        $extMiddle = trim((string)($extracted['middle_name'] ?? ''));
+        $extLast = trim((string)($extracted['last_name'] ?? ''));
+
+        // 1. Evaluate Full Name Match with Order-Independent, Middle-Name-Tolerant Token Matching
         $extractedName = trim((string)($extracted['full_name'] ?? ''));
         if (empty($extractedName)) {
-            $first = trim((string)($extracted['first_name'] ?? ''));
-            $last = trim((string)($extracted['last_name'] ?? ''));
-            $extractedName = trim($first . ' ' . $last);
+            $extractedName = trim(implode(' ', array_filter([$extFirst, $extMiddle, $extLast], fn($v) => $v !== '')));
         }
 
         $rawOcrText = trim((string)($extracted['raw_text'] ?? ''));
@@ -2628,8 +3314,17 @@ class VerificationService
         } elseif (empty($extractedName) && empty($rawOcrText)) {
             $nameDiscrepancyReason = 'Full Name could not be read or extracted from the submitted ID.';
         } else {
-            // Aggressive Name Matching: Sanitization + Contiguous Substring Search + >= 60% Forgiving Fuzzy Match
-            $matchRes = self::matchNameAggressively($dbName, $rawOcrText, $extractedName, 60.0);
+            $matchRes = self::matchNameAggressively(
+                $dbName,
+                $rawOcrText,
+                $extractedName,
+                60.0,
+                [
+                    'first_name' => $extFirst,
+                    'middle_name' => $extMiddle,
+                    'last_name' => $extLast,
+                ]
+            );
             $nameMatched = $matchRes['matched'];
             $nameSimilarityScore = $matchRes['score'];
 
@@ -2646,51 +3341,161 @@ class VerificationService
             }
         }
 
-        // 2. Evaluate Birthday Match with Universal Date Format Parsing
-        $extractedBirthday = trim((string)($extracted['birthday'] ?? ''));
+        // 2. Evaluate Birthday Match with Case-Insensitive Normalized YYYY-MM-DD Comparison
+        $extractedBirthday = trim((string)($extracted['birth_date'] ?? ($extracted['birthday'] ?? '')));
+        $rawExtBirthday = trim((string)($extracted['raw_birthday'] ?? ''));
+        $birthdayIsExplicit = !array_key_exists('birthday_is_explicit', $extracted) || !empty($extracted['birthday_is_explicit']);
         $birthdayMatched = false;
         $bdayDiscrepancyReason = '';
         $normDbDate = self::parseUniversalDate($dbBirthday);
-        $normExtDate = self::parseUniversalDate($extractedBirthday);
+
+        $extDateCandidates = [];
+        $pushDateCand = static function (?string $iso) use (&$extDateCandidates): void {
+            if ($iso !== null && $iso !== '' && !in_array($iso, $extDateCandidates, true)) {
+                $extDateCandidates[] = $iso;
+            }
+        };
+        if (!empty($extracted['birthday_candidates']) && is_array($extracted['birthday_candidates'])) {
+            foreach ($extracted['birthday_candidates'] as $candIso) {
+                if (is_string($candIso) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $candIso)) {
+                    $pushDateCand($candIso);
+                }
+            }
+        }
+        if ($rawExtBirthday !== '') {
+            foreach (self::extractUniversalDateCandidates($rawExtBirthday) as $candIso) {
+                $pushDateCand($candIso);
+            }
+        }
+        if ($extractedBirthday !== '') {
+            foreach (self::extractUniversalDateCandidates($extractedBirthday) as $candIso) {
+                $pushDateCand($candIso);
+            }
+        }
+        $normExtDate = !empty($extDateCandidates) ? $extDateCandidates[0] : self::parseUniversalDate($extractedBirthday);
+        if ($normExtDate !== null) {
+            $pushDateCand($normExtDate);
+        }
+
+        $rawDatePattern = '/\b(?:\d{4}\s*[\-\/.]\s*\d{1,2}\s*[\-\/.]\s*\d{1,2}|\d{1,2}\s*[\-\/.]\s*\d{1,2}\s*[\-\/.]\s*\d{4}|[A-Za-z]{3,12}\.?[\s\-]+\d{1,2}[\s,\.\-]+(?:19|20)\d{2}|\d{1,2}[\s\-\/]+[A-Za-z]{3,12}\.?[\s,\-\/]+(?:19|20)\d{2}|(?:19|20)\d{2}[\s\-\/]+[A-Za-z]{3,12}\.?[\s\-\/]+\d{1,2})\b/i';
 
         if (empty($dbBirthday) || $normDbDate === null) {
-            $bdayDiscrepancyReason = 'Account Information has no valid registered Birthday.';
-        } elseif (empty($extractedBirthday) || $normExtDate === null) {
-            $bdayDiscrepancyReason = 'Date of birth could not be read or is missing from ID.';
-        } else {
-            // Direct standardized Y-m-d comparison
-            if ($normDbDate === $normExtDate) {
+            // If account has no birthday stored yet, do not fail on birthday mismatch
+            $birthdayMatched = true;
+        } elseif (!empty($extDateCandidates)) {
+            if (in_array($normDbDate, $extDateCandidates, true)) {
                 $birthdayMatched = true;
-            } else {
-                // Ambiguity check: if day/month could be swapped (e.g. 01/08/2006 vs 08/01/2006)
-                $dbParts = explode('-', $normDbDate);
-                $extParts = explode('-', $normExtDate);
-                if (
-                    $dbParts[0] === $extParts[0] &&
-                    $dbParts[1] === $extParts[2] &&
-                    $dbParts[2] === $extParts[1]
-                ) {
-                    $birthdayMatched = true;
-                } else {
-                    $dispDb = date('F j, Y', strtotime($normDbDate));
-                    $dispExt = date('F j, Y', strtotime($normExtDate));
-                    $bdayDiscrepancyReason = "Birthday discrepancy: ID date ({$dispExt}) does not match registered birthday ({$dispDb}).";
+                $normExtDate = $normDbDate;
+            } elseif (!$birthdayIsExplicit && $rawOcrText !== '') {
+                if (preg_match_all($rawDatePattern, $rawOcrText, $dateCands)) {
+                    foreach ($dateCands[0] as $candDateStr) {
+                        $cands = self::extractUniversalDateCandidates($candDateStr);
+                        if (in_array($normDbDate, $cands, true)) {
+                            $birthdayMatched = true;
+                            $normExtDate = $normDbDate;
+                            break;
+                        }
+                    }
                 }
+            }
+
+            if (!$birthdayMatched) {
+                $dispDb = date('F j, Y', strtotime($normDbDate));
+                $dispExt = $normExtDate ? date('F j, Y', strtotime($normExtDate)) : $extractedBirthday;
+                $bdayDiscrepancyReason = "Birthday mismatch: ID date ({$dispExt}) does not match your registered birthday ({$dispDb}).";
+            }
+        } else {
+            // If no explicit single DOB field was parsed, check date tokens in raw OCR text
+            if ($rawOcrText !== '' && preg_match_all($rawDatePattern, $rawOcrText, $dateCands)) {
+                foreach ($dateCands[0] as $candDateStr) {
+                    $cands = self::extractUniversalDateCandidates($candDateStr);
+                    if (in_array($normDbDate, $cands, true)) {
+                        $birthdayMatched = true;
+                        $normExtDate = $normDbDate;
+                        break;
+                    }
+                }
+            }
+            if (!$birthdayMatched) {
+                $bdayDiscrepancyReason = 'Date of birth could not be verified against your registered account birthday on the uploaded ID.';
+            }
+        }
+
+        // 2b. Optional Sex/Gender Case-Insensitive Comparison (skipped automatically if missing on account or ID; never checks address)
+        $sexMatched = true;
+        $sexDiscrepancyReason = '';
+        $normalizeSexValue = static function (string $val): string {
+            $upper = mb_strtoupper(trim($val), 'UTF-8');
+            if ($upper === 'F' || $upper === 'FEMALE') return 'FEMALE';
+            if ($upper === 'M' || $upper === 'MALE') return 'MALE';
+            return $upper;
+        };
+        $dbSexRaw = trim((string)($account['sex'] ?? ($account['gender'] ?? '')));
+        $extSexRaw = trim((string)($extracted['sex'] ?? ($extracted['gender'] ?? '')));
+        if ($dbSexRaw !== '' && $extSexRaw !== '') {
+            $normDbSex = $normalizeSexValue($dbSexRaw);
+            $normExtSex = $normalizeSexValue($extSexRaw);
+            if (in_array($normDbSex, ['FEMALE', 'MALE'], true) && in_array($normExtSex, ['FEMALE', 'MALE'], true) && $normDbSex !== $normExtSex) {
+                $sexMatched = false;
+                $sexDiscrepancyReason = "Sex mismatch: ID ({$normExtSex}) does not match registered account ({$normDbSex}).";
+            }
+        }
+
+        // Detect whether OCR/Vision completely failed to read any person name vs read a conflicting person name
+        $isNameUnreadable = false;
+        if (!$nameMatched && $extractedName === '' && $extFirst === '' && $extLast === '') {
+            $nonHeaderTokens = array_diff(self::tokenizeNameWords($rawOcrText), [
+                'republika', 'ng', 'pilipinas', 'republic', 'of', 'the', 'philippines', 'pambansang',
+                'pagkakakilanlan', 'philippine', 'national', 'id', 'philsys', 'philid', 'identification',
+                'system', 'card', 'digital', 'number', 'apelyido', 'last', 'name', 'mga', 'pangalan',
+                'given', 'names', 'first', 'gitnang', 'middle', 'petsa', 'kapanganakan', 'date', 'birth',
+                'tirahan', 'address', 'sex', 'kasarian', 'phl', 'psa', 'driver', 'license', 'passport',
+                'umid', 'philhealth', 'postal', 'voter', 'prc', 'sss', 'gsis', 'january', 'february',
+                'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'
+            ]);
+            $alphaNameCands = array_filter($nonHeaderTokens, static fn(string $t): bool => strlen($t) >= 3 && !ctype_digit($t));
+            if (count($alphaNameCands) < 2) {
+                $isNameUnreadable = true;
             }
         }
 
         // 3. STRICT IDENTITY ENFORCEMENT:
-        // BOTH Full Name AND Birthday MUST match account records.
-        // If either data point mismatches, immediately halt and reject the verification.
-        if (!$nameMatched || !$birthdayMatched) {
-            $failMsg = 'Verification Failed: Account information does not match the ID.';
+        // Compare core Name and Birthdate (plus optional Sex only when explicitly present on both); reject clearly if belonging to another person.
+        if (!$nameMatched || !$birthdayMatched || !$sexMatched) {
+            if (!$nameMatched && $isNameUnreadable && $birthdayMatched) {
+                $failMsg = 'Unable to read your full name from the uploaded ID clearly. Please upload a clearer, well-lit image of your matching ID.';
+            } elseif (!$nameMatched && !$birthdayMatched) {
+                $failMsg = 'The personal information (Name and Date of Birth) on your uploaded ID does not match the details registered on your account. Please upload a valid ID that matches your account information.';
+            } elseif (!$nameMatched) {
+                $failMsg = 'The Name on your uploaded ID does not match your registered account name. Please upload a valid ID that matches your account information.';
+            } elseif (!$birthdayMatched) {
+                $failMsg = 'The Date of Birth on your uploaded ID does not match your registered birthday. Please upload a valid ID that matches your account information.';
+            } else {
+                $failMsg = 'The personal information on your uploaded ID does not match the details registered on your account. Please upload a valid ID that matches your account information.';
+            }
+
+            error_log(sprintf(
+                '[ID Name/DOB Verification] nameMatched=%s birthdayMatched=%s nameUnreadable=%s dbNameLen=%d extName="%s" rawOcrLen=%d score=%.1f',
+                $nameMatched ? 'true' : 'false',
+                $birthdayMatched ? 'true' : 'false',
+                $isNameUnreadable ? 'true' : 'false',
+                strlen($dbName),
+                substr(preg_replace('/\s+/', ' ', $extractedName), 0, 60),
+                strlen($rawOcrText),
+                $nameSimilarityScore
+            ));
 
             return [
                 'match' => false,
                 'reason' => $failMsg,
                 'extracted_name' => $extractedName ?: $dbName,
                 'name_matched' => $nameMatched,
+                'name_unreadable' => $isNameUnreadable,
                 'birthday_matched' => $birthdayMatched,
+                'sex_matched' => $sexMatched,
+                'name_error' => $nameDiscrepancyReason,
+                'birthday_error' => $bdayDiscrepancyReason,
+                'sex_error' => $sexDiscrepancyReason,
                 'notes' => 'Rejected: ' . $failMsg,
                 'name_similarity' => $nameSimilarityScore,
                 'standardized_db_birthday' => $normDbDate,

@@ -20,7 +20,8 @@ if ($requestMethod === 'OPTIONS') {
 }
 
 // Authentication Check: All authenticated users can access their own profile
-Auth::requireAuthJson();
+// Allow password-gate completion actions when must_change_password is active
+Auth::requireAuthJson(null, true);
 
 $currentUser = Auth::user();
 $userId = (int)$currentUser['id'];
@@ -34,6 +35,9 @@ try {
     // 1. GET: Fetch Current User Profile Details
     // -------------------------------------------------------------------------
     if ($requestMethod === 'GET') {
+        if (Auth::mustChangePassword()) {
+            Auth::emitPasswordChangeRequiredJson();
+        }
         $stmt = $pdo->prepare("
             SELECT u.id, u.unit_id, u.username, u.name, u.email, u.phone, 
                    u.profile_picture,
@@ -78,6 +82,10 @@ try {
         }
 
         $action = trim((string)($input['action'] ?? (isset($_FILES['profile_picture']) ? 'upload_profile_picture' : 'change_password')));
+
+        if (Auth::mustChangePassword() && !in_array($action, ['complete_first_login_password', 'change_password'], true)) {
+            Auth::emitPasswordChangeRequiredJson();
+        }
 
         // ACTION: Upload Profile Picture (Owner and Tenant)
         if ($action === 'upload_profile_picture' || isset($_FILES['profile_picture'])) {
@@ -308,9 +316,18 @@ try {
 
         // ACTION: Validate & Stage ID Document (Front & Back Sides Required) with Strict ID Type Cross-Checking
         if ($action === 'validate_and_stage_id') {
-            $userStmt = $pdo->prepare("SELECT * FROM users WHERE id = :id LIMIT 1");
+            $userStmt = $pdo->prepare("SELECT id, name, username, email, birthday, verification_status, is_verified, id_type, id_photo_filename, id_photo_back_filename, pending_id_path, pending_id_back_path, pending_id_type FROM users WHERE id = :id LIMIT 1", [PDO::ATTR_EMULATE_PREPARES => true]);
             $userStmt->execute([':id' => $userId]);
             $currentUserRecord = $userStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$currentUserRecord) {
+                http_response_code(404);
+                echo json_encode([
+                    'status' => 'error',
+                    'code' => 'USER_NOT_FOUND',
+                    'message' => 'User account not found.'
+                ]);
+                exit;
+            }
             $isVerifiedUser = ((int)($currentUserRecord['is_verified'] ?? 0) === 1 || ($currentUserRecord['verification_status'] ?? '') === 'verified' || !empty($_SESSION['is_updating_verified_id']));
             $idType = trim((string)($input['id_type'] ?? ($_POST['id_type'] ?? '')));
 
@@ -490,29 +507,53 @@ try {
                 exit;
             }
 
-            // 2. Validate ID Document Type using fast OCR, Gemini Vision (if configured), and multi-pass rotated OCR
+            // 2. Strict Pre-Scan ID Validation BEFORE proceeding to Live Face Scan:
+            // Verifies BOTH Document Type AND registered account Personal Information (Name + Birthday).
             $rawOcrText = trim((string)($input['ocr_raw_text'] ?? ($_POST['ocr_raw_text'] ?? '')));
-            $validationResult = VerificationService::validateIdDocument($idType, $frontDestination, $rawOcrText, $backDestination);
-            $rawOcrText = $validationResult['raw_text'];
-            $typeCheck = $validationResult['type_check'];
+            $procTmpPath = null;
+            if (isset($_FILES['id_photo_processed']) && $_FILES['id_photo_processed']['error'] === UPLOAD_ERR_OK && !empty($_FILES['id_photo_processed']['tmp_name'])) {
+                $procTmpPath = $uploadDir . '/tmp_proc_' . $userId . '_' . bin2hex(random_bytes(4)) . '.jpg';
+                if (!@move_uploaded_file($_FILES['id_photo_processed']['tmp_name'], $procTmpPath)) {
+                    @copy($_FILES['id_photo_processed']['tmp_name'], $procTmpPath);
+                }
+            }
 
-            // 3. ID TYPE CROSS-CHECK: Enforce validation rule that attached ID must match chosen Document Type
-            if (empty($validationResult['matched']) && empty($validationResult['skipped'])) {
+            $preScanValidation = VerificationService::validateIdBeforeFaceScan(
+                $idType,
+                $frontDestination,
+                $currentUserRecord,
+                $rawOcrText,
+                $backDestination,
+                $procTmpPath
+            );
+            if ($procTmpPath && file_exists($procTmpPath)) {
+                @unlink($procTmpPath);
+            }
+
+            // 3. HARD-STOP GATE: Reject wrong ID type, unreadable ID, or personal info mismatch (Name/Birthday)
+            if (empty($preScanValidation['matched'])) {
                 @unlink($frontDestination);
                 @unlink($backDestination);
-                $mismatchDetail = trim((string)($typeCheck['reason'] ?? ''));
-                $mismatchDetail = (string)preg_replace('/^(?:Verification\s+Failed:\s*)+/i', '', $mismatchDetail);
-                if ($mismatchDetail === '') {
-                    $mismatchDetail = 'The uploaded document does not match the selected ID type.';
+                unset($_SESSION['staged_id_photo'], $_SESSION['staged_id_photo_back'], $_SESSION['staged_id_type']);
+                if (!$isVerifiedUser) {
+                    $pdo->prepare("UPDATE users SET pending_id_path = NULL, pending_id_back_path = NULL, pending_id_type = NULL WHERE id = :id")
+                        ->execute([':id' => $userId]);
+                }
+
+                $failCode = (string)($preScanValidation['code'] ?? 'ID_VALIDATION_FAILED');
+                $failMsg = trim((string)($preScanValidation['message'] ?? ''));
+                $failMsg = (string)preg_replace('/^(?:Verification\s+(?:Failed|Error):\s*)+/i', '', $failMsg);
+                if ($failMsg === '') {
+                    $failMsg = 'Your uploaded ID does not match your registered account information. Please upload a valid matching ID.';
                 }
                 http_response_code(422);
                 echo json_encode([
                     'status' => 'error',
-                    'verification_status' => 'unverified',
-                    'code' => 'ID_TYPE_MISMATCH',
-                    'message' => $mismatchDetail,
-                    'details' => $typeCheck,
-                    'validation_method' => $validationResult['method'] ?? 'ocr'
+                    'valid' => false,
+                    'verification_status' => $isVerifiedUser ? 'verified' : 'unverified',
+                    'code' => $failCode,
+                    'message' => $failMsg,
+                    'details' => $preScanValidation['details'] ?? []
                 ]);
                 exit;
             }
@@ -580,6 +621,7 @@ try {
             http_response_code(200);
             echo json_encode([
                 'status' => 'success',
+                'valid' => true,
                 'is_verified' => $isVerifiedUser ? 1 : 0,
                 'is_updating' => $isVerifiedUser,
                 'message' => 'Front and Back ID documents validated and staged successfully.',
@@ -697,10 +739,10 @@ try {
                 }
             }
 
-            // Fetch current registered user account information
-            $userStmt = $pdo->prepare("SELECT id, name, username, email, birthday, verification_status, is_verified, id_type, id_photo_filename, pending_id_path, pending_id_type FROM users WHERE id = :id LIMIT 1");
+            // Fetch current registered user account Name & Birthday directly from the users table
+            $userStmt = $pdo->prepare("SELECT id, name, username, email, birthday, verification_status, is_verified, id_type, id_photo_filename, id_photo_back_filename, pending_id_path, pending_id_back_path, pending_id_type FROM users WHERE id = :id LIMIT 1", [PDO::ATTR_EMULATE_PREPARES => true]);
             $userStmt->execute([':id' => $userId]);
-            $accountUser = $userStmt->fetch();
+            $accountUser = $userStmt->fetch(PDO::FETCH_ASSOC);
 
             if (!$accountUser) {
                 http_response_code(404);
@@ -818,11 +860,23 @@ try {
             // If raw OCR text was not passed by client (or needs multi-pass/Vision verification), run unified validator
             $idTypePreValidated = false;
             $idTypeCheck = null;
+            $docValidationVisionFields = [
+                'first_name' => '',
+                'middle_name' => '',
+                'last_name' => '',
+                'full_name' => '',
+                'birthday' => '',
+            ];
             if (!isset($_SERVER['HTTP_X_MOCK_OCR_NAME']) && !isset($_POST['mock_ocr_data']) && !isset($_SERVER['HTTP_X_MOCK_OCR_RAW'])) {
-                $docValidation = VerificationService::validateIdDocument($idType, $idDestination, (string)($rawOcrText ?? ''), $backDestination ?? null);
+                $docValidation = VerificationService::validateIdDocument($idType, $idDestination, (string)($rawOcrText ?? ''), $backDestination ?? null, true);
                 if (!empty($docValidation['raw_text'])) {
                     $rawOcrText = $docValidation['raw_text'];
                 }
+                $docValidationVisionFields['first_name'] = trim((string)($docValidation['extracted_first_name'] ?? ''));
+                $docValidationVisionFields['middle_name'] = trim((string)($docValidation['extracted_middle_name'] ?? ''));
+                $docValidationVisionFields['last_name'] = trim((string)($docValidation['extracted_last_name'] ?? ''));
+                $docValidationVisionFields['full_name'] = trim((string)($docValidation['extracted_name'] ?? ''));
+                $docValidationVisionFields['birthday'] = trim((string)($docValidation['extracted_birthday'] ?? ''));
                 if (empty($docValidation['skipped'])) {
                     $idTypeCheck = $docValidation['type_check'];
                     $idTypePreValidated = true;
@@ -937,6 +991,24 @@ try {
             // 6. STEP 2: Dedicated OCR Extraction for Cardholder Details (Name & Birthday)
             // Only reached if the physical document strictly passed ID type verification
             $ocrResult = VerificationService::extractIdDataWithOCR($ocrImagePath, $rawOcrText, $accountUser, $idType);
+            if (!empty($docValidationVisionFields['first_name']) && empty($ocrResult['first_name'])) {
+                $ocrResult['first_name'] = $docValidationVisionFields['first_name'];
+            }
+            if (!empty($docValidationVisionFields['middle_name']) && empty($ocrResult['middle_name'])) {
+                $ocrResult['middle_name'] = $docValidationVisionFields['middle_name'];
+            }
+            if (!empty($docValidationVisionFields['last_name']) && empty($ocrResult['last_name'])) {
+                $ocrResult['last_name'] = $docValidationVisionFields['last_name'];
+            }
+            if (!empty($docValidationVisionFields['full_name'])) {
+                $ocrResult['full_name'] = $docValidationVisionFields['full_name'];
+                $ocrResult['success'] = true;
+            }
+            if (!empty($docValidationVisionFields['birthday'])) {
+                $ocrResult['birthday'] = $docValidationVisionFields['birthday'];
+                $ocrResult['birthday_is_explicit'] = true;
+                $ocrResult['success'] = true;
+            }
 
             if (!$ocrResult['success']) {
                 $textFailureReason = "Verification Failed: ID photo is unclear or blurry.";
@@ -1163,6 +1235,59 @@ try {
             exit;
         }
 
+        // ACTION B0: Mandatory First-Login Password Change
+        if ($action === 'complete_first_login_password') {
+            $newPassword = (string)($input['new_password'] ?? '');
+            $confirmPassword = (string)($input['confirm_password'] ?? '');
+
+            if ($newPassword === '' || $confirmPassword === '') {
+                http_response_code(422);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => 'Please enter and confirm your new password.'
+                ]);
+                exit;
+            }
+
+            $chk = $pdo->prepare("SELECT password_hash, COALESCE(must_change_password, FALSE) AS must_change_password FROM users WHERE id = :id LIMIT 1");
+            $chk->execute([':id' => $userId]);
+            $row = $chk->fetch();
+
+            if (!$row || !AccessControl::toBoolean($row['must_change_password'] ?? false)) {
+                http_response_code(403);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => 'Initial password change has already been completed. Use Account Settings to change your password.'
+                ]);
+                exit;
+            }
+
+            $pwdErr = Auth::validateNewPassword($newPassword, $confirmPassword, (string)($row['password_hash'] ?? ''));
+            if ($pwdErr !== null) {
+                http_response_code(422);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => $pwdErr
+                ]);
+                exit;
+            }
+
+            $newHash = password_hash($newPassword, PASSWORD_DEFAULT);
+            $updateStmt = $pdo->prepare("UPDATE users SET password_hash = :hash, must_change_password = FALSE WHERE id = :id");
+            $updateStmt->execute([':hash' => $newHash, ':id' => $userId]);
+
+            Auth::clearMustChangePasswordFlag();
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
+
+            echo json_encode([
+                'status' => 'success',
+                'message' => 'Password updated! Welcome to TaraRent.'
+            ]);
+            exit;
+        }
+
         // ACTION B: Change Account Password
         if ($action === 'change_password') {
             $currentPassword = (string)($input['current_password'] ?? '');
@@ -1178,20 +1303,12 @@ try {
                 exit;
             }
 
-            if ($newPassword !== $confirmPassword) {
+            $formatErr = Auth::validateNewPassword($newPassword, $confirmPassword, null);
+            if ($formatErr !== null) {
                 http_response_code(422);
                 echo json_encode([
                     'status' => 'error',
-                    'message' => 'New password and confirmation do not match.'
-                ]);
-                exit;
-            }
-
-            if (strlen($newPassword) < 6) {
-                http_response_code(422);
-                echo json_encode([
-                    'status' => 'error',
-                    'message' => 'New password must be at least 6 characters in length.'
+                    'message' => $formatErr
                 ]);
                 exit;
             }
@@ -1210,10 +1327,25 @@ try {
                 exit;
             }
 
+            $reuseErr = Auth::validateNewPassword($newPassword, $confirmPassword, (string)$row['password_hash']);
+            if ($reuseErr !== null) {
+                http_response_code(422);
+                echo json_encode([
+                    'status' => 'error',
+                    'message' => $reuseErr
+                ]);
+                exit;
+            }
+
             // Hash and update to new password
-            $newHash = password_hash($newPassword, PASSWORD_BCRYPT);
-            $updateStmt = $pdo->prepare("UPDATE users SET password_hash = :hash WHERE id = :id");
+            $newHash = password_hash($newPassword, PASSWORD_DEFAULT);
+            $updateStmt = $pdo->prepare("UPDATE users SET password_hash = :hash, must_change_password = FALSE WHERE id = :id");
             $updateStmt->execute([':hash' => $newHash, ':id' => $userId]);
+
+            Auth::clearMustChangePasswordFlag();
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_write_close();
+            }
 
             echo json_encode([
                 'status' => 'success',

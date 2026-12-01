@@ -316,6 +316,35 @@ try {
             if (strcasecmp($paymentTypeInput, 'Advance Payment') === 0) {
                 $isAdvancePayment = true;
             }
+
+            // Server-side guardrail: block Advance Payment and Advance Deposit for moved-out accounts
+            $tenantStatusStmt = $pdo->prepare("SELECT rental_status, move_out_date, is_archived, deleted_at FROM users WHERE id = :id LIMIT 1");
+            $tenantStatusStmt->execute([':id' => $tenantId]);
+            $tenantStatusRow = $tenantStatusStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $isTenantMovedOut = in_array(strtolower(trim((string)($tenantStatusRow['rental_status'] ?? 'active'))), ['moved_out', 'moved out', 'archived'], true)
+                || filter_var($tenantStatusRow['is_archived'] ?? false, FILTER_VALIDATE_BOOLEAN)
+                || !empty($tenantStatusRow['move_out_date'])
+                || !empty($tenantStatusRow['deleted_at']);
+            $targetRowType = '';
+            if ($targetPaymentId > 0) {
+                $tpStmt = $pdo->prepare("SELECT payment_type FROM payments WHERE id = :pid AND tenant_id = :tid LIMIT 1");
+                $tpStmt->execute([':pid' => $targetPaymentId, ':tid' => $tenantId]);
+                $targetRowType = trim((string)($tpStmt->fetchColumn() ?: ''));
+            }
+            if ($isTenantMovedOut && (
+                $isAdvancePayment
+                || strcasecmp($paymentTypeInput, 'Advance Deposit') === 0
+                || strcasecmp($targetRowType, 'Advance Deposit') === 0
+                || strcasecmp($targetRowType, 'Advance Payment') === 0
+            )) {
+                http_response_code(422);
+                echo json_encode([
+                    'status'  => 'error',
+                    'code'    => 'MOVED_OUT_ADVANCE_NOT_ALLOWED',
+                    'message' => 'Advance payment and advance deposit are not available for moved-out accounts. Please settle your remaining balance only.'
+                ]);
+                exit;
+            }
             $parsedCycleTs = strtotime($rawCycleInput);
             $billingCycle = $parsedCycleTs ? date('Y-m-01', $parsedCycleTs) : date('Y-m-01');
             $paymentMethod = trim((string)($_POST['payment_method'] ?? 'GCash / Bank Transfer'));
@@ -402,6 +431,16 @@ try {
                 $todayManila = date('Y-m-d');
 
                 if ($existing) {
+                    if ($isTenantMovedOut && in_array(strtolower(trim((string)($existing['payment_type'] ?? 'Rent'))), ['advance payment', 'advance deposit'], true)) {
+                        $pdo->rollBack();
+                        http_response_code(422);
+                        echo json_encode([
+                            'status'  => 'error',
+                            'code'    => 'MOVED_OUT_ADVANCE_NOT_ALLOWED',
+                            'message' => 'Advance payment and advance deposit are not available for moved-out accounts. Please settle your remaining balance only.'
+                        ]);
+                        exit;
+                    }
                     if ($existing['status'] === 'pending_setup') {
                         $pdo->rollBack();
                         http_response_code(422);
@@ -749,10 +788,10 @@ try {
 
         if ($singleId > 0) {
             $stmt = $pdo->prepare("
-                SELECT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, un.unit_number
+                SELECT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, u.profile_picture AS tenant_profile_picture, un.unit_number
                 FROM payments p
                 JOIN users u ON p.tenant_id = u.id
-                JOIN units un ON p.unit_id = un.id
+                LEFT JOIN units un ON COALESCE(p.unit_id, u.unit_id) = un.id
                 WHERE p.id = :pid
                 LIMIT 1
             ");
@@ -760,6 +799,7 @@ try {
             $singlePayment = $stmt->fetch(PDO::FETCH_ASSOC);
 
             if ($singlePayment) {
+                $singlePayment['tenant_avatar_url'] = TenantService::resolveAvatarUrl($singlePayment['tenant_profile_picture'] ?? null);
                 echo json_encode([
                     'status' => 'success',
                     'payment' => $singlePayment
@@ -774,20 +814,20 @@ try {
 
         if (Auth::isTenant() && $currentUser) {
             $stmt = $pdo->prepare("
-                SELECT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, un.unit_number
+                SELECT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, u.profile_picture AS tenant_profile_picture, un.unit_number
                 FROM payments p
                 JOIN users u ON p.tenant_id = u.id
-                JOIN units un ON p.unit_id = un.id
+                LEFT JOIN units un ON COALESCE(p.unit_id, u.unit_id) = un.id
                 WHERE p.tenant_id = :tid
                 ORDER BY p.id DESC
             ");
             $stmt->execute([':tid' => $currentUser['id']]);
         } else {
             $stmt = $pdo->query("
-                SELECT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, un.unit_number
+                SELECT p.*, u.name AS tenant_name, u.username AS tenant_username, u.move_in_date, u.profile_picture AS tenant_profile_picture, un.unit_number
                 FROM payments p
                 JOIN users u ON p.tenant_id = u.id
-                JOIN units un ON p.unit_id = un.id
+                LEFT JOIN units un ON COALESCE(p.unit_id, u.unit_id) = un.id
                 WHERE (u.is_archived = FALSE OR u.is_archived IS NULL)
                   AND u.is_active = TRUE
                   AND u.deleted_at IS NULL
@@ -795,6 +835,10 @@ try {
             ");
         }
         $payments = $stmt->fetchAll();
+        foreach ($payments as &$pRow) {
+            $pRow['tenant_avatar_url'] = TenantService::resolveAvatarUrl($pRow['tenant_profile_picture'] ?? null);
+        }
+        unset($pRow);
 
         echo json_encode([
             'status' => 'success',

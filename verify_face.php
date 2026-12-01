@@ -29,6 +29,7 @@ require_once __DIR__ . '/config/db.php';
 require_once __DIR__ . '/config/auth.php';
 require_once __DIR__ . '/includes/verification_service.php';
 require_once __DIR__ . '/includes/notification_service.php';
+require_once __DIR__ . '/includes/tenant_service.php';
 
 // 1. Enforce Tenant Authentication
 if (!Auth::check() || !Auth::isTenant()) {
@@ -38,13 +39,21 @@ if (!Auth::check() || !Auth::isTenant()) {
         'message' => 'Unauthorized. Please log in as a tenant.'
     ]);
 }
+if (Auth::mustChangePassword()) {
+    sendFaceJsonResponse(403, [
+        'status' => 'error',
+        'code' => 'PASSWORD_CHANGE_REQUIRED',
+        'is_verified' => 0,
+        'message' => 'Please change your initial password before verifying your identity.'
+    ]);
+}
 
 $currentUser = Auth::user();
 $userId = (int)$currentUser['id'];
 $pdo = Database::getConnection();
 
-// Fetch latest tenant record
-$userStmt = $pdo->prepare("SELECT * FROM users WHERE id = :id LIMIT 1");
+// Fetch latest tenant Name & Birthday directly from users table
+$userStmt = $pdo->prepare("SELECT id, name, username, email, birthday, verification_status, is_verified, id_type, id_photo_filename, id_photo_back_filename, pending_id_path, pending_id_back_path, pending_id_type, profile_picture, terms_accepted, privacy_acknowledged FROM users WHERE id = :id LIMIT 1", [PDO::ATTR_EMULATE_PREPARES => true]);
 $userStmt->execute([':id' => $userId]);
 $accountUser = $userStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -231,22 +240,27 @@ if (!empty($_POST['upload_id_only']) || $action === 'validate_and_stage_id') {
 
         if ($saved) {
             $rawOcrText = trim((string)($_POST['ocr_raw_text'] ?? ''));
-            $validationResult = VerificationService::validateIdDocument($idType, $dest, $rawOcrText);
-            $rawOcrText = $validationResult['raw_text'];
-            $typeCheck = $validationResult['type_check'];
+            $preScanValidation = VerificationService::validateIdBeforeFaceScan(
+                $idType,
+                $dest,
+                $accountUser,
+                $rawOcrText
+            );
 
-            if (empty($validationResult['matched']) && empty($validationResult['skipped'])) {
+            if (empty($preScanValidation['matched'])) {
                 @unlink($dest);
-                $mismatchDetail = trim((string)($typeCheck['reason'] ?? ''));
-                $mismatchDetail = (string)preg_replace('/^(?:Verification\s+Failed:\s*)+/i', '', $mismatchDetail);
-                if ($mismatchDetail === '') {
-                    $mismatchDetail = 'The uploaded document does not match the selected ID type.';
+                unset($_SESSION['staged_id_photo'], $_SESSION['staged_id_photo_back'], $_SESSION['staged_id_type']);
+                $failMsg = trim((string)($preScanValidation['message'] ?? ''));
+                $failMsg = (string)preg_replace('/^(?:Verification\s+(?:Failed|Error):\s*)+/i', '', $failMsg);
+                if ($failMsg === '') {
+                    $failMsg = 'Your uploaded ID does not match your registered account information. Please upload a valid matching ID.';
                 }
                 sendFaceJsonResponse(422, [
                     'status' => 'error',
-                    'code' => 'ID_TYPE_MISMATCH',
-                    'message' => $mismatchDetail,
-                    'details' => $typeCheck
+                    'valid' => false,
+                    'code' => (string)($preScanValidation['code'] ?? 'ID_VALIDATION_FAILED'),
+                    'message' => $failMsg,
+                    'details' => $preScanValidation['details'] ?? []
                 ]);
             }
 
@@ -293,6 +307,7 @@ if (!empty($_POST['upload_id_only']) || $action === 'validate_and_stage_id') {
 
             sendFaceJsonResponse(200, [
                 'status' => 'success',
+                'valid' => true,
                 'is_verified' => $isVerifiedUser ? 1 : 0,
                 'is_updating' => $isVerifiedUser,
                 'message' => 'ID photo validated and staged successfully.',
@@ -531,25 +546,36 @@ if (!$idFilePath || !file_exists($idFilePath)) {
     ]);
 }
 
-// 4. Strict ID Type Document Classification & Active OCR Cross-Checking
-// Ensure the "ID Type" selected from the dropdown menu exactly matches the physical ID document uploaded by the user.
+// 4. Strict ID Document Type & Account Personal Info Cross-Checking
+// Ensure BOTH the selected ID type AND registered personal info (Name + Birthday) match before Face++ execution.
 $idType = trim((string)($_POST['id_type'] ?? ($accountUser['id_type'] ?? '')));
 $rawOcrText = trim((string)($_POST['ocr_raw_text'] ?? ''));
 
-// Scan/validate the ID document type using unified orientation-tolerant validator
-if (!empty($idType)) {
-    $docValidation = VerificationService::validateIdDocument($idType, $idFilePath, $rawOcrText);
-    if (!empty($docValidation['raw_text'])) {
-        $rawOcrText = $docValidation['raw_text'];
+$backPathForCheck = null;
+if (!empty($_SESSION['staged_id_photo_back']) && !str_starts_with((string)$_SESSION['staged_id_photo_back'], 'http')) {
+    $candBack = $uploadDir . '/' . basename((string)$_SESSION['staged_id_photo_back']);
+    if (file_exists($candBack) && filesize($candBack) > 0) {
+        $backPathForCheck = $candBack;
     }
-    if (empty($docValidation['matched']) && empty($docValidation['skipped'])) {
-        $mismatchDetail = trim((string)($docValidation['type_check']['reason'] ?? ''));
-        $mismatchDetail = (string)preg_replace('/^(?:Verification\s+Failed:\s*)+/i', '', $mismatchDetail);
-        if ($mismatchDetail === '') {
-            $mismatchDetail = 'The uploaded document does not match the selected ID type.';
-        }
-        $handleFailure($mismatchDetail);
+}
+
+$preFaceIdCheck = VerificationService::validateIdBeforeFaceScan(
+    $idType !== '' ? $idType : 'Other Valid Government ID',
+    $idFilePath,
+    $accountUser,
+    $rawOcrText,
+    $backPathForCheck
+);
+if (empty($preFaceIdCheck['matched'])) {
+    $failMsg = trim((string)($preFaceIdCheck['message'] ?? ''));
+    $failMsg = (string)preg_replace('/^(?:Verification\s+(?:Failed|Error):\s*)+/i', '', $failMsg);
+    if ($failMsg === '') {
+        $failMsg = 'Your uploaded ID does not match your registered account information. Please upload a valid matching ID.';
     }
+    $handleFailure($failMsg, 0.0, [
+        'code' => (string)($preFaceIdCheck['code'] ?? 'ID_INFO_MISMATCH'),
+        'details' => $preFaceIdCheck['details'] ?? []
+    ]);
 }
 
 // 5. Face++ Compare API Request
@@ -722,6 +748,12 @@ if ($isConfidenceMatch) {
         'status' => 'success',
         'is_verified' => 1,
         'verification_status' => 'verified',
+        'id_type' => $idTypeToSave,
+        'id_photo_filename' => $idFilenameToSave,
+        'id_photo_back_filename' => $idBackFilenameToSave,
+        'id_photo_url' => TenantService::resolveIdDocumentUrl($idFilenameToSave),
+        'id_photo_back_url' => TenantService::resolveIdDocumentUrl($idBackFilenameToSave),
+        'verified_at' => date('F d, Y'),
         'confidence' => round($confidence, 2),
         'threshold_1e4' => round($threshold1e4, 2),
         'threshold_1e5' => round($threshold1e5, 2),

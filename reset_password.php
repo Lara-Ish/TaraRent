@@ -88,18 +88,18 @@ if ($tokenMode) {
         $newPassword = (string)($_POST['new_password'] ?? '');
         $confirmPassword = (string)($_POST['confirm_password'] ?? '');
 
-        if (empty($newPassword) || strlen($newPassword) < 6) {
-            $errorMessage = 'Password must be at least 6 characters long.';
-        } elseif ($newPassword !== $confirmPassword) {
-            $errorMessage = 'Passwords do not match.';
+        $formatErr = Auth::validateNewPassword($newPassword, $confirmPassword, null);
+        if ($formatErr !== null) {
+            $errorMessage = $formatErr;
         } else {
             $userId = (int)$resetRecord['user_id'];
             $userCheckStmt = $pdo->prepare("SELECT password_hash FROM users WHERE id = :id LIMIT 1");
             $userCheckStmt->execute([':id' => $userId]);
             $currentHash = $userCheckStmt->fetchColumn();
 
-            if (!empty($currentHash) && password_verify($newPassword, (string)$currentHash)) {
-                $errorMessage = 'You cannot use your previous password as your new password.';
+            $reuseErr = Auth::validateNewPassword($newPassword, $confirmPassword, !empty($currentHash) ? (string)$currentHash : null);
+            if ($reuseErr !== null) {
+                $errorMessage = $reuseErr;
             } else {
                 try {
                     $pdo->beginTransaction();
@@ -107,7 +107,7 @@ if ($tokenMode) {
                     $resetId = (int)$resetRecord['id'];
                     $newHash = password_hash($newPassword, PASSWORD_DEFAULT);
 
-                    $updateUser = $pdo->prepare("UPDATE users SET password_hash = :hash, updated_at = NOW() WHERE id = :id");
+                    $updateUser = $pdo->prepare("UPDATE users SET password_hash = :hash, must_change_password = FALSE, updated_at = NOW() WHERE id = :id");
                     $updateUser->execute([':hash' => $newHash, ':id' => $userId]);
 
                     $markUsed = $pdo->prepare("UPDATE password_resets SET used_at = NOW() WHERE id = :id");
@@ -175,10 +175,8 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $errorMessage = 'Please provide a valid registered email address.';
     } elseif (empty($code) || !preg_match('/^[0-9]{6}$/', $code)) {
         $errorMessage = 'Please enter the 6-digit numeric verification code sent to your email.';
-    } elseif (empty($newPassword) || strlen($newPassword) < 6) {
-        $errorMessage = 'Password must be at least 6 characters long.';
-    } elseif ($newPassword !== $confirmPassword) {
-        $errorMessage = 'Passwords do not match.';
+    } elseif (($formatErr2 = Auth::validateNewPassword($newPassword, $confirmPassword, null)) !== null) {
+        $errorMessage = $formatErr2;
     } else {
         // Find latest active code for this email
         $stmt = $pdo->prepare("
@@ -219,8 +217,9 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $userCheckStmt->execute([':id' => $userId]);
                 $currentHash = $userCheckStmt->fetchColumn();
 
-                if (!empty($currentHash) && password_verify($newPassword, (string)$currentHash)) {
-                    $errorMessage = 'You cannot use your previous password as your new password.';
+                $reuseErr2 = Auth::validateNewPassword($newPassword, $confirmPassword, !empty($currentHash) ? (string)$currentHash : null);
+                if ($reuseErr2 !== null) {
+                    $errorMessage = $reuseErr2;
                 } else {
                     // Verification successful! Update password
                     try {
@@ -230,7 +229,7 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
                         $newHash = password_hash($newPassword, PASSWORD_DEFAULT);
 
                         // Update user credentials
-                        $updateUser = $pdo->prepare("UPDATE users SET password_hash = :hash, updated_at = NOW() WHERE id = :id");
+                        $updateUser = $pdo->prepare("UPDATE users SET password_hash = :hash, must_change_password = FALSE, updated_at = NOW() WHERE id = :id");
                         $updateUser->execute([':hash' => $newHash, ':id' => $userId]);
 
                         // Invalidate the used verification code
@@ -454,35 +453,54 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
             </div>
           <?php endif; ?>
 
-          <form action="reset_password.php" method="POST">
+          <form action="reset_password.php" method="POST" id="resetPwdForm">
             <input type="hidden" name="token" value="<?= htmlspecialchars($token, ENT_QUOTES, 'UTF-8') ?>">
 
             <div class="form-group">
               <label for="new_password" class="form-label">New Password</label>
-              <input 
-                type="password" 
-                id="new_password" 
-                name="new_password" 
-                class="clay-input" 
-                placeholder="Enter at least 6 characters" 
-                required 
-                minlength="6"
-                autofocus
-              >
+              <div style="position: relative; width: 100%; display: flex; align-items: center;">
+                <input 
+                  type="password" 
+                  id="new_password" 
+                  name="new_password" 
+                  class="clay-input" 
+                  style="width: 100%; padding-right: 42px; box-sizing: border-box;"
+                  placeholder="At least 8 characters with 1 number" 
+                  required 
+                  minlength="8"
+                  autofocus
+                >
+                <button type="button" onclick="toggleResetPwdVisibility('new_password', this)" aria-label="Show or hide new password" title="Show Password" style="position: absolute; right: 12px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: #5C4028; cursor: pointer; padding: 4px; display: inline-flex; align-items: center; justify-content: center; z-index: 2;">
+                  <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
+                </button>
+              </div>
+              <div id="resetPwdRules" style="margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: rgba(140, 109, 67, 0.08); font-size: 12px; font-weight: 700; color: #7A6245; display: flex; flex-direction: column; gap: 4px;">
+                <div data-rule="length"><span class="rc-rule-dot">•</span> At least 8 characters</div>
+                <div data-rule="number"><span class="rc-rule-dot">•</span> At least 1 number</div>
+                <div data-rule="match"><span class="rc-rule-dot">•</span> Passwords match</div>
+              </div>
             </div>
 
             <div class="form-group">
               <label for="confirm_password" class="form-label">Confirm New Password</label>
-              <input 
-                type="password" 
-                id="confirm_password" 
-                name="confirm_password" 
-                class="clay-input" 
-                placeholder="Confirm your new password" 
-                required 
-                minlength="6"
-              >
+              <div style="position: relative; width: 100%; display: flex; align-items: center;">
+                <input 
+                  type="password" 
+                  id="confirm_password" 
+                  name="confirm_password" 
+                  class="clay-input" 
+                  style="width: 100%; padding-right: 42px; box-sizing: border-box;"
+                  placeholder="Confirm your new password" 
+                  required 
+                  minlength="8"
+                >
+                <button type="button" onclick="toggleResetPwdVisibility('confirm_password', this)" aria-label="Show or hide confirm password" title="Show Password" style="position: absolute; right: 12px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: #5C4028; cursor: pointer; padding: 4px; display: inline-flex; align-items: center; justify-content: center; z-index: 2;">
+                  <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
+                </button>
+              </div>
             </div>
+
+            <div id="resetClientErr" style="display: none; color: #b91c1c; font-size: 12.5px; font-weight: 700; margin-bottom: 10px;"></div>
 
             <button type="submit" class="clay-btn clay-btn-primary clay-btn-full" style="margin-top: 10px;">
               <span>Set Password &amp; Activate</span>
@@ -524,7 +542,7 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
           </div>
         <?php endif; ?>
 
-        <form action="reset_password.php" method="POST">
+        <form action="reset_password.php" method="POST" id="resetPwdForm">
           <div class="form-group">
             <label for="email" class="form-label">Registered Email</label>
             <input 
@@ -560,29 +578,48 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
           <div class="form-group">
             <label for="new_password" class="form-label">New Password</label>
-            <input 
-              type="password" 
-              id="new_password" 
-              name="new_password" 
-              class="clay-input" 
-              placeholder="At least 6 characters" 
-              required 
-              minlength="6"
-            >
+            <div style="position: relative; width: 100%; display: flex; align-items: center;">
+              <input 
+                type="password" 
+                id="new_password" 
+                name="new_password" 
+                class="clay-input" 
+                style="width: 100%; padding-right: 42px; box-sizing: border-box;"
+                placeholder="At least 8 characters with 1 number" 
+                required 
+                minlength="8"
+              >
+              <button type="button" onclick="toggleResetPwdVisibility('new_password', this)" aria-label="Show or hide new password" title="Show Password" style="position: absolute; right: 12px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: #5C4028; cursor: pointer; padding: 4px; display: inline-flex; align-items: center; justify-content: center; z-index: 2;">
+                <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
+              </button>
+            </div>
+            <div id="resetPwdRules" style="margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: rgba(140, 109, 67, 0.08); font-size: 12px; font-weight: 700; color: #7A6245; display: flex; flex-direction: column; gap: 4px;">
+              <div data-rule="length"><span class="rc-rule-dot">•</span> At least 8 characters</div>
+              <div data-rule="number"><span class="rc-rule-dot">•</span> At least 1 number</div>
+              <div data-rule="match"><span class="rc-rule-dot">•</span> Passwords match</div>
+            </div>
           </div>
 
           <div class="form-group">
             <label for="confirm_password" class="form-label">Confirm New Password</label>
-            <input 
-              type="password" 
-              id="confirm_password" 
-              name="confirm_password" 
-              class="clay-input" 
-              placeholder="Re-type new password" 
-              required 
-              minlength="6"
-            >
+            <div style="position: relative; width: 100%; display: flex; align-items: center;">
+              <input 
+                type="password" 
+                id="confirm_password" 
+                name="confirm_password" 
+                class="clay-input" 
+                style="width: 100%; padding-right: 42px; box-sizing: border-box;"
+                placeholder="Re-type new password" 
+                required 
+                minlength="8"
+              >
+              <button type="button" onclick="toggleResetPwdVisibility('confirm_password', this)" aria-label="Show or hide confirm password" title="Show Password" style="position: absolute; right: 12px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: #5C4028; cursor: pointer; padding: 4px; display: inline-flex; align-items: center; justify-content: center; z-index: 2;">
+                <i data-lucide="eye" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>
+              </button>
+            </div>
           </div>
+
+          <div id="resetClientErr" style="display: none; color: #b91c1c; font-size: 12.5px; font-weight: 700; margin-bottom: 10px;"></div>
 
           <button type="submit" class="clay-btn clay-btn-primary clay-btn-full" style="margin-top: 10px;">
             <span>Verify Code &amp; Reset Password</span>
@@ -603,5 +640,69 @@ if (!$tokenMode && $_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
   </div>
 
+  <script>
+    window.toggleResetPwdVisibility = function(inputId, btn) {
+      const input = document.getElementById(inputId);
+      if (!input) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      if (btn) {
+        btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+        btn.setAttribute('title', show ? 'Hide Password' : 'Show Password');
+        btn.innerHTML = `<i data-lucide="${show ? 'eye-off' : 'eye'}" style="width: 18px; height: 18px; pointer-events: none;" aria-hidden="true"></i>`;
+        if (window.lucide && typeof window.lucide.createIcons === 'function') {
+          window.lucide.createIcons();
+        }
+      }
+    };
+    (function() {
+      const form = document.getElementById('resetPwdForm');
+      const p1 = document.getElementById('new_password');
+      const p2 = document.getElementById('confirm_password');
+      const rules = document.getElementById('resetPwdRules');
+      const errEl = document.getElementById('resetClientErr');
+      if (!form || !p1 || !p2) return;
+
+      const refresh = () => {
+        if (!rules) return;
+        const v1 = p1.value || '';
+        const v2 = p2.value || '';
+        const checks = {
+          length: v1.length >= 8,
+          number: /[0-9]/.test(v1),
+          match: v1.length > 0 && v1 === v2
+        };
+        Object.keys(checks).forEach((k) => {
+          const item = rules.querySelector(`[data-rule="${k}"]`);
+          if (!item) return;
+          const met = checks[k];
+          item.style.color = met ? '#047857' : '#7A6245';
+          const dot = item.querySelector('.rc-rule-dot');
+          if (dot) dot.textContent = met ? '✓' : '•';
+        });
+      };
+
+      p1.addEventListener('input', refresh);
+      p2.addEventListener('input', refresh);
+
+      form.addEventListener('submit', (e) => {
+        if (errEl) errEl.style.display = 'none';
+        const v1 = p1.value || '';
+        const v2 = p2.value || '';
+        let msg = '';
+        if (v1.length < 8) msg = 'Password must be at least 8 characters long.';
+        else if (!/[0-9]/.test(v1)) msg = 'Password must contain at least 1 number.';
+        else if (v1 !== v2) msg = 'Passwords do not match.';
+
+        if (msg) {
+          e.preventDefault();
+          if (errEl) {
+            errEl.textContent = msg;
+            errEl.style.display = 'block';
+          }
+        }
+      });
+    })();
+  </script>
 </body>
 </html>

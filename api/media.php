@@ -55,7 +55,7 @@ $allowedBuckets = [
     'receipts', 'payments', 'proofs',
     'maintenance', 'tickets',
     'reports', 'requests',
-    'avatars', 'id_verifications', 'live_captures', 'general'
+    'avatars', 'id_verifications', 'id_photos', 'ids', 'live_captures', 'general'
 ];
 
 $fileName = basename(end($segments));
@@ -100,7 +100,7 @@ if ($bucket === 'receipts' || $bucket === 'payments' || $bucket === 'proofs') {
 } elseif ($bucket === 'reports' || $bucket === 'requests') {
     $bucketAliases = array_values(array_unique([$bucket, 'reports', 'requests']));
 } else {
-    $bucketAliases = array_values(array_unique([$bucket, 'receipts', 'maintenance', 'reports', 'avatars', 'id_verifications']));
+    $bucketAliases = array_values(array_unique([$bucket, 'receipts', 'maintenance', 'reports', 'avatars', 'id_verifications', 'id_photos', 'ids']));
 }
 
 // 1. Check local filesystem uploads/ directory first

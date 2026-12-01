@@ -24,6 +24,10 @@ if (!class_exists('Auth') || !Auth::check()) {
     exit;
 }
 
+if (Auth::mustChangePassword()) {
+    Auth::emitPasswordChangeRequiredJson();
+}
+
 $currentUser = Auth::user();
 $tenantId = (int)($currentUser['id'] ?? 0);
 $unitId = !empty($currentUser['unit_id']) ? (int)$currentUser['unit_id'] : null;
