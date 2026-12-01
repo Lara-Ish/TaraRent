@@ -2941,49 +2941,9 @@ try {
           <div class="maintenance-folder-body" id="directoryFolderBody">
             <!-- 1. ACTIVE TENANTS VIEW (UNIT CARDS GRID) -->
             <div id="directoryActiveView" role="tabpanel" aria-labelledby="btnTabActiveDirectory" style="display: block;">
-              <div class="directory-toolbar" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
+              <div class="directory-toolbar" style="display: flex; align-items: center; justify-content: flex-start; margin-bottom: 14px;">
                 <div class="directory-active-counter" id="directoryActiveUnitsCounter">
                   <?= $activeUnitsCount ?> active unit<?= $activeUnitsCount === 1 ? '' : 's' ?>
-                </div>
-                <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                  <div class="rc-history-search-wrap" style="min-width: 190px;">
-                    <input type="text"
-                           id="activeDirectorySearchInput"
-                           class="rc-history-search-input"
-                           placeholder="Search unit, tenant, username..."
-                           aria-label="Search active units and tenants"
-                           oninput="applyActiveDirectoryFilters()">
-                    <i data-lucide="search" class="rc-history-search-icon" aria-hidden="true"></i>
-                  </div>
-                  <div class="kanban-filter-wrap" style="min-width: 145px;">
-                    <select id="activeDirectoryStatusFilter"
-                            class="kanban-filter-select"
-                            aria-label="Filter active directory by status"
-                            onchange="applyActiveDirectoryFilters()">
-                      <option value="all">All Units</option>
-                      <option value="occupied">Occupied Only</option>
-                      <option value="available">Available Only</option>
-                      <option value="paid">Paid / Advance</option>
-                      <option value="overdue">Overdue</option>
-                      <option value="moved_out">Moved Out Pending</option>
-                    </select>
-                    <span class="kanban-filter-caret" aria-hidden="true">▼</span>
-                  </div>
-                  <div class="kanban-filter-wrap" style="min-width: 135px;">
-                    <select id="activeDirectorySortOrder"
-                            class="kanban-filter-select"
-                            aria-label="Sort active units"
-                            onchange="applyActiveDirectoryFilters()">
-                      <option value="unit_asc">Unit (A–Z)</option>
-                      <option value="unit_desc">Unit (Z–A)</option>
-                      <option value="tenant_asc">Tenant (A–Z)</option>
-                      <option value="status_overdue">Overdue First</option>
-                    </select>
-                    <span class="kanban-filter-caret" aria-hidden="true">▼</span>
-                  </div>
-                  <button type="button" class="clay-btn clay-btn-secondary" onclick="resetActiveDirectoryFilters()" style="padding: 7px 14px; font-size: 12.5px; border-radius: 8px; font-weight: 700;">
-                    ↺ Reset
-                  </button>
                 </div>
               </div>
 
@@ -6811,12 +6771,10 @@ try {
     }
 
     function resetActiveDirectoryFilters() {
-      const sEl = document.getElementById('activeDirectorySearchInput');
-      const stEl = document.getElementById('activeDirectoryStatusFilter');
-      const soEl = document.getElementById('activeDirectorySortOrder');
-      if (sEl) sEl.value = '';
-      if (stEl) stEl.value = 'all';
-      if (soEl) soEl.value = 'unit_asc';
+      const globalEl = document.getElementById('ownerGlobalSearchInput');
+      if (globalEl && globalEl.value) {
+        globalEl.value = '';
+      }
       applyActiveDirectoryFilters();
     }
 
@@ -6840,61 +6798,35 @@ try {
 
       if (!gridEl) return;
 
-      const localQ = (document.getElementById('activeDirectorySearchInput')?.value || '').trim().toLowerCase();
       const globalQ = (typeof getActiveUniversalSearchQuery === 'function') ? getActiveUniversalSearchQuery() : '';
-      const statusFilter = (document.getElementById('activeDirectoryStatusFilter')?.value || 'all').toLowerCase().trim();
-      const sortOrder = (document.getElementById('activeDirectorySortOrder')?.value || 'unit_asc').toLowerCase().trim();
 
-      let list = allUnitsList.filter(u => {
-        const tenants = Array.isArray(u.tenants) ? u.tenants : [];
-        const isOccupied = tenants.length > 0;
-        const primary = isOccupied ? tenants[0] : null;
-        const isPaidUp = isOccupied ? !!(typeof u.is_paid_up === 'boolean' ? u.is_paid_up : (primary && primary.is_paid_up)) : false;
-        const unitOverdueDays = isOccupied ? parseInt(u.overdue_days ?? (primary ? primary.overdue_days : 0) ?? 0, 10) || 0 : 0;
-        const isMovedOut = !!(primary && (primary.rental_status || 'active') === 'moved_out');
+      let list = globalQ
+        ? allUnitsList.filter(u => {
+            const tenants = Array.isArray(u.tenants) ? u.tenants : [];
+            const isOccupied = tenants.length > 0;
+            const primary = isOccupied ? tenants[0] : null;
+            const isPaidUp = isOccupied ? !!(typeof u.is_paid_up === 'boolean' ? u.is_paid_up : (primary && primary.is_paid_up)) : false;
+            const unitOverdueDays = isOccupied ? parseInt(u.overdue_days ?? (primary ? primary.overdue_days : 0) ?? 0, 10) || 0 : 0;
 
-        if (statusFilter === 'occupied' && !isOccupied) return false;
-        if (statusFilter === 'available' && isOccupied) return false;
-        if (statusFilter === 'paid' && (!isOccupied || !isPaidUp)) return false;
-        if (statusFilter === 'overdue' && (!isOccupied || isPaidUp || unitOverdueDays <= 0)) return false;
-        if (statusFilter === 'moved_out' && !isMovedOut) return false;
+            const hay = [
+              u.unit_number || '',
+              isOccupied ? 'occupied' : 'available',
+              primary ? (primary.name || '') : '',
+              primary ? (primary.username || '') : '',
+              primary ? (primary.email || '') : '',
+              primary ? (primary.covered_until_display || '') : '',
+              isPaidUp ? 'paid on time advance' : (unitOverdueDays > 0 ? 'overdue late' : 'up to date')
+            ].join(' ').toLowerCase();
 
-        const hay = [
-          u.unit_number || '',
-          isOccupied ? 'occupied' : 'available',
-          primary ? (primary.name || '') : '',
-          primary ? (primary.username || '') : '',
-          primary ? (primary.email || '') : '',
-          primary ? (primary.covered_until_display || '') : '',
-          isPaidUp ? 'paid on time advance' : (unitOverdueDays > 0 ? 'overdue late' : 'up to date')
-        ].join(' ').toLowerCase();
-
-        if (localQ && typeof matchesSearchTokens === 'function' && !matchesSearchTokens(hay, localQ)) return false;
-        if (globalQ && typeof matchesSearchTokens === 'function' && !matchesSearchTokens(hay, globalQ)) return false;
-        return true;
-      });
+            return typeof matchesSearchTokens === 'function' ? matchesSearchTokens(hay, globalQ) : hay.includes(globalQ);
+          })
+        : [...allUnitsList];
 
       list = [...list].sort((a, b) => {
         const uNameA = String(a.unit_number || '');
         const uNameB = String(b.unit_number || '');
         const numA = parseInt(uNameA.replace(/\D/g, ''), 10) || 0;
         const numB = parseInt(uNameB.replace(/\D/g, ''), 10) || 0;
-        const pA = Array.isArray(a.tenants) && a.tenants[0] ? a.tenants[0] : null;
-        const pB = Array.isArray(b.tenants) && b.tenants[0] ? b.tenants[0] : null;
-
-        if (sortOrder === 'unit_desc') {
-          return (numB - numA) || uNameB.localeCompare(uNameA);
-        }
-        if (sortOrder === 'tenant_asc') {
-          const nA = pA ? String(pA.name || '').toLowerCase() : 'zzzzzz';
-          const nB = pB ? String(pB.name || '').toLowerCase() : 'zzzzzz';
-          return nA.localeCompare(nB) || (numA - numB);
-        }
-        if (sortOrder === 'status_overdue') {
-          const ovA = (pA && !a.is_paid_up) ? (parseInt(a.overdue_days || pA.overdue_days || 0, 10) || 0) : -1;
-          const ovB = (pB && !b.is_paid_up) ? (parseInt(b.overdue_days || pB.overdue_days || 0, 10) || 0) : -1;
-          if (ovB !== ovA) return ovB - ovA;
-        }
         return (numA - numB) || uNameA.localeCompare(uNameB);
       });
 
