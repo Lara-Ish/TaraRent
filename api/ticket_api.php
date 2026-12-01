@@ -222,10 +222,11 @@ try {
             exit;
         }
 
-        // Enforce unpaid balance restriction: tenants with unpaid balances cannot submit maintenance tickets
+        // Enforce unified owed-balance check: allow submission whenever actualOwed <= 0 (including settled ₱0.00 or +₱ advance credit)
         require_once __DIR__ . '/../includes/tenant_service.php';
         $settlementCheck = TenantService::checkTenantSettlement($pdo, $tenantId);
-        if (!$settlementCheck['is_settled'] && ($settlementCheck['unpaid_count'] > 0 || $settlementCheck['unpaid_balance'] > 0.01)) {
+        $actualOwed = max(0.0, round((float)($settlementCheck['total_amount_due'] ?? 0.0) - (float)($settlementCheck['total_amount_paid'] ?? 0.0), 2));
+        if ($actualOwed > 0.01) {
             http_response_code(403);
             echo json_encode([
                 'status'  => 'error',
@@ -361,11 +362,12 @@ try {
         // Ensure status and urgency/priority strictly match PostgreSQL check constraints ('open'/'pending', 'low'/'medium'/'high'/'urgent')
         $ticketStatus = 'open';
 
+        $nowManila = date('Y-m-d H:i:s');
         $stmt = $pdo->prepare("
             INSERT INTO maintenance_tickets 
                 (tenant_id, unit_id, title, description, photo_path, category, priority, status, actual_cost, created_at)
             VALUES 
-                (:tenant_id, :unit_id, :title, :description, :photo_path, :category, :priority, :status, 0.00, NOW())
+                (:tenant_id, :unit_id, :title, :description, :photo_path, :category, :priority, :status, 0.00, :created_at)
         ");
         $stmt->execute([
             ':tenant_id' => $tenantId,
@@ -375,7 +377,8 @@ try {
             ':photo_path' => $photoPathStr,
             ':category' => $category,
             ':priority' => $priority,
-            ':status' => $ticketStatus
+            ':status' => $ticketStatus,
+            ':created_at' => $nowManila
         ]);
 
         $newId = (int)$pdo->lastInsertId();

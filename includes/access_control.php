@@ -117,25 +117,29 @@ class AccessControl
             || $isArchived
             || $hasDeletedAt;
 
-        // Query outstanding balance and unpaid/pending bill counts from payments table
+        // Query unified owed-balance (totalBilledDue - totalVerifiedPaid) so advance credits/overpayments never trigger debt flags
         $payStmt = $pdo->prepare("
             SELECT 
                 COUNT(*) AS total_records,
-                COALESCE(SUM(CASE WHEN (COALESCE(amount_due, 0) - COALESCE(amount_paid, 0)) > 0.01 THEN (amount_due - amount_paid) ELSE 0 END), 0) AS total_unpaid_balance,
-                COALESCE(SUM(CASE WHEN status IN ('unpaid', 'overdue', 'rejected', 'pending_setup') THEN 1 ELSE 0 END), 0) AS unpaid_count,
-                COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(payment_type, 'Rent'))) != 'advance payment' AND LOWER(TRIM(COALESCE(status, ''))) != 'pending_setup' THEN COALESCE(amount_due, 0) ELSE 0 END), 0) AS total_amount_due,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) IN ('approved', 'verified', 'paid') THEN COALESCE(CASE WHEN COALESCE(amount_paid, 0) > 0 THEN amount_paid ELSE COALESCE(amount_due, 0) END, 0) ELSE 0 END), 0) AS total_amount_paid,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) IN ('unpaid', 'overdue', 'rejected', 'pending_setup') AND LOWER(TRIM(COALESCE(payment_type, 'Rent'))) != 'advance payment' THEN 1 ELSE 0 END), 0) AS unpaid_count,
+                COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
             FROM payments
             WHERE tenant_id = :tid
         ");
         $payStmt->execute([':tid' => $userId]);
         $payRow = $payStmt->fetch(PDO::FETCH_ASSOC);
 
-        $unpaidBalance = round((float)($payRow['total_unpaid_balance'] ?? 0.0), 2);
-        $unpaidCount = (int)($payRow['unpaid_count'] ?? 0);
+        $totalDue = round((float)($payRow['total_amount_due'] ?? 0.0), 2);
+        $totalPaid = round((float)($payRow['total_amount_paid'] ?? 0.0), 2);
+        $actualOwed = max(0.0, round($totalDue - $totalPaid, 2));
+        $unpaidBalance = ($actualOwed > 0.01) ? $actualOwed : 0.0;
+        $unpaidCount = ($actualOwed > 0.01) ? (int)($payRow['unpaid_count'] ?? 0) : 0;
         $pendingCount = (int)($payRow['pending_count'] ?? 0);
 
-        // Account has debt if monetary balance remaining or unpaid bills exist
-        $hasDebt = ($unpaidBalance > 0.01 || $unpaidCount > 0);
+        // Account has debt ONLY if genuine actualOwed > 0 (never if settled at 0 or holding advance credit)
+        $hasDebt = ($actualOwed > 0.01);
         $isSettled = (!$hasDebt && $pendingCount === 0);
 
         // Classify strict RBAC mode

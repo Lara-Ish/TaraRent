@@ -40,11 +40,11 @@ class TenantService
         $stmt = $pdo->prepare("
             SELECT 
                 COUNT(*) AS total_records,
-                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-                SUM(CASE WHEN status IN ('unpaid', 'overdue', 'pending_setup', 'rejected') THEN 1 ELSE 0 END) AS unpaid_count,
-                SUM(CASE WHEN (COALESCE(amount_due, 0) - COALESCE(amount_paid, 0)) > 0.01 THEN (amount_due - amount_paid) ELSE 0 END) AS total_unpaid_balance,
-                SUM(COALESCE(amount_due, 0)) AS total_amount_due,
-                SUM(COALESCE(amount_paid, 0)) AS total_amount_paid
+                SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) IN ('unpaid', 'overdue', 'pending_setup', 'rejected') AND LOWER(TRIM(COALESCE(payment_type, 'Rent'))) != 'advance payment' THEN 1 ELSE 0 END) AS unpaid_count,
+                SUM(CASE WHEN LOWER(TRIM(COALESCE(payment_type, 'Rent'))) != 'advance payment' AND LOWER(TRIM(COALESCE(status, ''))) != 'pending_setup' AND (COALESCE(amount_due, 0) - COALESCE(amount_paid, 0)) > 0.01 THEN (amount_due - amount_paid) ELSE 0 END) AS total_unpaid_balance,
+                SUM(CASE WHEN LOWER(TRIM(COALESCE(payment_type, 'Rent'))) != 'advance payment' AND LOWER(TRIM(COALESCE(status, ''))) != 'pending_setup' THEN COALESCE(amount_due, 0) ELSE 0 END) AS total_amount_due,
+                SUM(CASE WHEN LOWER(TRIM(COALESCE(status, ''))) IN ('approved', 'verified', 'paid') THEN COALESCE(CASE WHEN COALESCE(amount_paid, 0) > 0 THEN amount_paid ELSE COALESCE(amount_due, 0) END, 0) ELSE 0 END) AS total_amount_paid
             FROM payments 
             WHERE tenant_id = :tid
         ");
@@ -54,9 +54,16 @@ class TenantService
         $totalRecords  = (int)($res['total_records'] ?? 0);
         $pendingCount  = (int)($res['pending_count'] ?? 0);
         $unpaidCount   = (int)($res['unpaid_count'] ?? 0);
-        $unpaidBalance = round((float)($res['total_unpaid_balance'] ?? 0.0), 2);
         $totalDue      = round((float)($res['total_amount_due'] ?? 0.0), 2);
         $totalPaid     = round((float)($res['total_amount_paid'] ?? 0.0), 2);
+        $netBalance    = round($totalDue - $totalPaid, 2);
+        $actualOwed    = max(0.0, $netBalance);
+        $advanceCredit = ($netBalance < -0.01) ? round(abs($netBalance), 2) : 0.0;
+        $unpaidBalance = ($actualOwed > 0.01) ? $actualOwed : 0.0;
+        if ($actualOwed <= 0.01) {
+            $unpaidCount = 0;
+            $unpaidBalance = 0.0;
+        }
 
         $itemStmt = $pdo->prepare("
             SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status, receipt_filename
@@ -81,16 +88,23 @@ class TenantService
         $maxOverdueDays = 0;
         $earliestOverdueDueDate = null;
         foreach ($rawItems as $item) {
+            $pTypeLower = strtolower(trim((string)($item['payment_type'] ?? 'rent')));
+            $st   = strtolower(trim((string)($item['status'] ?? 'unpaid')));
+            // Skip non-pending items if net advance credit already settles all obligations
+            if ($netBalance <= 0.01 && $st !== 'pending') {
+                continue;
+            }
             $due  = round((float)($item['amount_due'] ?? 0), 2);
             $paid = round((float)($item['amount_paid'] ?? 0), 2);
-            $bal  = round(max(0.0, $due - $paid), 2);
-            $st   = strtolower(trim((string)($item['status'] ?? 'unpaid')));
+            $bal  = ($pTypeLower === 'advance payment') ? 0.0 : round(max(0.0, $due - $paid), 2);
             $bc   = $item['billing_cycle'] ?? null;
             $dd   = $item['due_date'] ?? null;
             $daysLate = self::computeDaysLate($dd);
 
-            $isLateUnpaidItem = in_array($st, ['unpaid', 'overdue', 'rejected', 'pending_setup'], true)
-                || ($st !== 'approved' && $st !== 'pending' && $bal > 0.01);
+            $isLateUnpaidItem = ($netBalance > 0.01) && ($pTypeLower !== 'advance payment') && (
+                in_array($st, ['unpaid', 'overdue', 'rejected', 'pending_setup'], true)
+                || ($st !== 'approved' && $st !== 'pending' && $bal > 0.01)
+            );
             if ($isLateUnpaidItem && $daysLate !== null && $daysLate > 0) {
                 if ($daysLate > $maxOverdueDays) {
                     $maxOverdueDays = $daysLate;
@@ -135,18 +149,24 @@ class TenantService
 
         return [
             'is_settled'                => $isSettled,
+            'has_unpaid_balance'        => ($actualOwed > 0.01),
+            'actual_owed'               => $actualOwed,
             'total_records'             => $totalRecords,
             'pending_count'             => $pendingCount,
             'unpaid_count'              => $unpaidCount,
             'unpaid_balance'            => $unpaidBalance,
             'unpaid_balance_formatted'  => '₱' . number_format($unpaidBalance, 2),
+            'net_balance'               => $netBalance,
+            'advance_credit'            => $advanceCredit,
+            'advance_credit_formatted'  => $advanceCredit > 0.01 ? ('+₱' . number_format($advanceCredit, 2)) : '₱0.00',
+            'is_credit_balance'         => $advanceCredit > 0.01,
             'total_amount_due'          => $totalDue,
             'total_amount_paid'         => $totalPaid,
             'overdue_days'              => $maxOverdueDays,
             'earliest_overdue_due_date' => $earliestOverdueDueDate,
             'unsettled_items'           => $unsettledItems,
-            'reasons'                  => $reasons,
-            'reason_text'              => !empty($reasons) ? implode(', ', $reasons) : 'All bills and charges are fully settled'
+            'reasons'                   => $reasons,
+            'reason_text'               => !empty($reasons) ? implode(', ', $reasons) : 'All bills and charges are fully settled'
         ];
     }
 
@@ -650,19 +670,41 @@ class TenantService
         $earliestDueDate = null;
         $earliestCycle = null;
         $latestSettledRentCycle = null;
-        $approvedRentDueDates = [];
+        $latestBilledRentCycle = null;
+        $latestRentAmountDue = 0.0;
+        $totalBilledDue = 0.0;
+        $totalVerifiedPaid = 0.0;
 
         foreach ($allPayments as $p) {
             $pType = strtolower(trim((string)($p['payment_type'] ?? 'rent')));
             $pStatus = strtolower(trim((string)($p['status'] ?? '')));
             $amtDue = (float)($p['amount_due'] ?? 0.0);
             $amtPaid = (float)($p['amount_paid'] ?? 0.0);
-            $remaining = max(0.0, $amtDue - $amtPaid);
+            $remaining = ($pType === 'advance payment') ? 0.0 : max(0.0, $amtDue - $amtPaid);
+
+            if ($pType === 'rent' && $amtDue > 0.01 && ($latestRentAmountDue <= 0.01)) {
+                $latestRentAmountDue = $amtDue;
+            }
+
+            if ($pStatus !== 'pending_setup') {
+                if ($pType !== 'advance payment') {
+                    $totalBilledDue += $amtDue;
+                    if ($pType === 'rent') {
+                        $rawCyc = !empty($p['billing_cycle']) ? (string)$p['billing_cycle'] : (!empty($p['due_date']) ? (string)$p['due_date'] : '');
+                        if ($rawCyc !== '') {
+                            $cNorm = date('Y-m-01', strtotime($rawCyc));
+                            if ($latestBilledRentCycle === null || $cNorm > $latestBilledRentCycle) {
+                                $latestBilledRentCycle = $cNorm;
+                            }
+                        }
+                    }
+                }
+                if ($pStatus === 'approved') {
+                    $totalVerifiedPaid += ($amtPaid > 0 ? $amtPaid : $amtDue);
+                }
+            }
 
             if ($pType === 'rent' && $pStatus === 'approved' && $remaining <= 0.01) {
-                if (!empty($p['due_date'])) {
-                    $approvedRentDueDates[] = date('Y-m-d', strtotime((string)$p['due_date']));
-                }
                 if (!empty($p['billing_cycle'])) {
                     $normCycle = date('Y-m-01', strtotime((string)$p['billing_cycle']));
                     if ($latestSettledRentCycle === null || $normCycle > $latestSettledRentCycle) {
@@ -676,7 +718,7 @@ class TenantService
                 }
             }
 
-            if (in_array($pStatus, ['unpaid', 'overdue', 'rejected', 'pending_setup', 'pending'], true) || $remaining > 0.01) {
+            if ($pType !== 'advance payment' && (in_array($pStatus, ['unpaid', 'overdue', 'rejected', 'pending_setup', 'pending'], true) || $remaining > 0.01)) {
                 if (!empty($p['due_date'])) {
                     $dNorm = date('Y-m-d', strtotime((string)$p['due_date']));
                     if ($earliestDueDate === null || $dNorm < $earliestDueDate) {
@@ -689,31 +731,49 @@ class TenantService
             }
         }
 
+        $monthlyRate = (float)($tenantUser['total_monthly_rent'] ?? 0.0);
+        if ($monthlyRate <= 0.01) {
+            $monthlyRate = (float)($tenantUser['monthly_rent'] ?? 0.0) + (float)($tenantUser['additional_fee'] ?? 0.0);
+        }
+        if ($monthlyRate <= 0.01 && $latestRentAmountDue > 0.01) {
+            $monthlyRate = $latestRentAmountDue;
+        }
+        if ($monthlyRate <= 0.01) {
+            $monthlyRate = 3000.00;
+        }
+        $monthlyRate = round($monthlyRate, 2);
+
+        $netBalance = round($totalBilledDue - $totalVerifiedPaid, 2);
+        $advanceCredit = ($netBalance < -0.01) ? round(abs($netBalance), 2) : 0.0;
+        $isCreditBalance = ($advanceCredit > 0.01);
+        $monthsCoveredByCredit = ($isCreditBalance && $monthlyRate > 0.01)
+            ? (int)floor(($advanceCredit + 0.005) / $monthlyRate)
+            : 0;
+
         $isPaidAndAdvanced = false;
         $nextDueDate = null;
         $nextBillingCycle = null;
 
-        if ($earliestDueDate !== null) {
+        // Only hold Next Due at an unpaid bill date if the tenant still genuinely owes money (netBalance > 0.01)
+        if ($earliestDueDate !== null && $netBalance > 0.01) {
             $nextDueDate = $earliestDueDate;
             $nextBillingCycle = $earliestCycle ?: date('Y-m-01', strtotime($earliestDueDate));
-        } elseif (!empty($tenantUser['next_due_date']) && strtotime((string)$tenantUser['next_due_date']) !== false) {
-            $storedNext = date('Y-m-d', strtotime((string)$tenantUser['next_due_date']));
-            if (!in_array($storedNext, $approvedRentDueDates, true) && $storedNext >= $todayStr) {
-                $nextDueDate = $storedNext;
-                $nextBillingCycle = date('Y-m-01', strtotime($storedNext));
-                $isPaidAndAdvanced = true;
+            $monthsCoveredByCredit = 0;
+        } else {
+            // If all current obligations are settled or covered by advance credit:
+            $anchorCycle = $latestSettledRentCycle;
+            if ($anchorCycle === null || ($latestBilledRentCycle !== null && $latestBilledRentCycle > $anchorCycle && $netBalance <= 0.01)) {
+                $anchorCycle = $latestBilledRentCycle;
             }
-        }
 
-        if ($nextDueDate === null) {
-            if ($latestSettledRentCycle !== null) {
-                // Paid and verified: automatically advance to the following month's billing cycle
+            if ($anchorCycle !== null) {
+                // Current settled/covered cycle is paid: advance 1 month past the paid cycle
                 $isPaidAndAdvanced = true;
-                $cursor = DateTimeImmutable::createFromFormat('Y-m-d', $latestSettledRentCycle, $tz) ?: $now->modify('first day of this month');
+                $cursor = DateTimeImmutable::createFromFormat('!Y-m-d', $anchorCycle, $tz) ?: $now->modify('first day of this month');
                 $cursor = $cursor->modify('first day of next month');
                 $candidateDue = self::computeDueDateForCycle($cursor->format('Y-m-d'), $billingDay);
 
-                // Ensure upcoming due date isn't stuck in an already-elapsed month
+                // Ensure base upcoming due cycle isn't stuck in an already-elapsed month before adding advance credit
                 $guard = 0;
                 while ($candidateDue < $todayStr && $guard < 36) {
                     $cursor = $cursor->modify('first day of next month');
@@ -721,10 +781,16 @@ class TenantService
                     $guard++;
                 }
 
+                // Shift forward dynamically for every full month covered by verified advance credit
+                if ($monthsCoveredByCredit > 0) {
+                    $cursor = $cursor->modify('+' . $monthsCoveredByCredit . ' months');
+                    $candidateDue = self::computeDueDateForCycle($cursor->format('Y-m-d'), $billingDay);
+                }
+
                 $nextBillingCycle = $cursor->format('Y-m-01');
                 $nextDueDate = $candidateDue;
             } else {
-                // Brand-new tenant with no ledger bills yet: derive dynamically from move_in_date or today
+                // Brand-new tenant with no Rent ledger bills yet: derive dynamically from move_in_date or today
                 $moveInStr = trim((string)($tenantUser['move_in_date'] ?? ''));
                 $anchor = ($moveInStr !== '' && strtotime($moveInStr) !== false)
                     ? (new DateTimeImmutable('@' . strtotime($moveInStr)))->setTimezone($tz)
@@ -735,19 +801,39 @@ class TenantService
                     $cursor = $cursor->modify('first day of next month');
                     $candidateDue = self::computeDueDateForCycle($cursor->format('Y-m-d'), $billingDay);
                 }
+                if ($monthsCoveredByCredit > 0) {
+                    $isPaidAndAdvanced = true;
+                    $cursor = $cursor->modify('+' . $monthsCoveredByCredit . ' months');
+                    $candidateDue = self::computeDueDateForCycle($cursor->format('Y-m-d'), $billingDay);
+                }
                 $nextBillingCycle = $cursor->format('Y-m-01');
                 $nextDueDate = $candidateDue;
             }
         }
 
         $dueTs = strtotime($nextDueDate);
+        $coveredUntilDisplay = null;
+        if ($isPaidAndAdvanced && $nextBillingCycle !== null) {
+            $covCursor = DateTimeImmutable::createFromFormat('!Y-m-d', $nextBillingCycle, $tz);
+            if ($covCursor) {
+                $coveredUntilDisplay = $covCursor->modify('-1 month')->format('M Y');
+            }
+        }
+
         return [
-            'next_due_date' => $nextDueDate,
-            'next_billing_cycle' => $nextBillingCycle,
-            'next_due_display' => date('M d, Y', $dueTs),
-            'short_due_display' => date('F j', $dueTs),
-            'billing_day' => $billingDay,
-            'is_paid_and_advanced' => $isPaidAndAdvanced,
+            'next_due_date'           => $nextDueDate,
+            'next_billing_cycle'      => $nextBillingCycle,
+            'next_due_display'        => date('M d, Y', $dueTs),
+            'short_due_display'       => date('F j', $dueTs),
+            'billing_day'             => $billingDay,
+            'is_paid_and_advanced'    => $isPaidAndAdvanced,
+            'monthly_rate'            => $monthlyRate,
+            'net_balance'             => $netBalance,
+            'advance_credit'          => $advanceCredit,
+            'advance_credit_formatted'=> $isCreditBalance ? ('+₱' . number_format($advanceCredit, 2)) : '₱0.00',
+            'is_credit_balance'       => $isCreditBalance,
+            'months_covered_by_credit'=> $monthsCoveredByCredit,
+            'covered_until_display'   => $coveredUntilDisplay,
         ];
     }
 

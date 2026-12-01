@@ -112,6 +112,21 @@ require_once dirname(__DIR__) . '/includes/storage_service.php';
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS move_out_date DATE NULL");
             $pdo->exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS monthly_rent DECIMAL(10,2) NULL");
             $pdo->exec("ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_type VARCHAR(50) NOT NULL DEFAULT 'Rent'");
+            try {
+                $pdo->exec("ALTER TABLE tenant_reports ALTER COLUMN attachment_path TYPE TEXT");
+            } catch (Throwable $repColEx) {}
+
+            // Durable binary/base64 media store so uploaded receipts, maintenance photos, and reports survive ephemeral disk restarts
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS media_files (
+                    file_key VARCHAR(255) PRIMARY KEY,
+                    bucket VARCHAR(80) NOT NULL DEFAULT 'general',
+                    mime_type VARCHAR(100) NOT NULL,
+                    data_base64 TEXT NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                )
+            ");
 
             // Index creation if not exists
             try {
@@ -175,6 +190,9 @@ require_once dirname(__DIR__) . '/includes/storage_service.php';
 
             try {
                 self::$instance = new PDO($dsn, self::$user, self::$pass, $options);
+                try {
+                    self::$instance->exec("SET TIME ZONE 'Asia/Manila'");
+                } catch (Throwable $tzEx) {}
                 self::ensureVerificationColumns(self::$instance);
                 return self::$instance;
             } catch (PDOException $e) {
@@ -336,5 +354,60 @@ require_once dirname(__DIR__) . '/includes/storage_service.php';
         </html>
         <?php
         exit;
+    }
+}
+
+if (!function_exists('rcFormatManilaDateTime')) {
+    /**
+     * Format a database date or timestamp string cleanly in Asia/Manila local time (e.g. "Dec 01, 2026 • 8:49 AM").
+     */
+    function rcFormatManilaDateTime(?string $raw, bool $includeTime = true): string
+    {
+        $val = trim((string)($raw ?? ''));
+        if ($val === '' || $val === '0000-00-00' || $val === '0000-00-00 00:00:00') {
+            return '';
+        }
+
+        // Preserve date-only values without fabricating 12:00 AM
+        $isDateOnly = (bool)preg_match('/^\d{4}-\d{2}-\d{2}$/', $val);
+
+        try {
+            $manilaTz = new DateTimeZone('Asia/Manila');
+            // Strip PostgreSQL fractional seconds if timezone offset isn't already attached cleanly
+            $hasExplicitTz = (bool)preg_match('/(Z|[+-]\d{2}(:?\d{2})?|UTC|GMT)$/i', $val);
+            if ($hasExplicitTz) {
+                $dt = (new DateTimeImmutable($val))->setTimezone($manilaTz);
+            } else {
+                $clean = preg_replace('/\.\d+$/', '', $val);
+                $dt = new DateTimeImmutable($clean, $manilaTz);
+            }
+
+            if ($isDateOnly || !$includeTime) {
+                return $dt->format('M d, Y');
+            }
+            return $dt->format('M d, Y • g:i A');
+        } catch (Throwable $e) {
+            $ts = strtotime($val);
+            if ($ts === false) {
+                return '';
+            }
+            return ($isDateOnly || !$includeTime) ? date('M d, Y', $ts) : date('M d, Y • g:i A', $ts);
+        }
+    }
+}
+
+if (!function_exists('rcPickSubmissionTimestamp')) {
+    /**
+     * Prefer full-precision created_at timestamp over date-only payment_date when displaying submission date + time.
+     */
+    function rcPickSubmissionTimestamp(?string $createdAt, ?string $paymentDate): string
+    {
+        $ca = trim((string)($createdAt ?? ''));
+        $pd = trim((string)($paymentDate ?? ''));
+        if ($ca !== '' && $pd !== '') {
+            // If payment_date matches the Manila calendar date of created_at (or created_at has full time), prefer created_at for time precision
+            return $ca;
+        }
+        return $ca !== '' ? $ca : $pd;
     }
 }

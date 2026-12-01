@@ -97,19 +97,24 @@ try {
                 $updatePaidSql = ", amount_paid = CASE WHEN amount_paid <= 0 THEN COALESCE(amount_due, 3000.00) ELSE amount_paid END";
             }
 
+            $verifiedAtManila = date('Y-m-d H:i:s');
+            $todayManila = date('Y-m-d');
+
             $stmt = $pdo->prepare("
                 UPDATE payments 
                 SET status = :status,
                     verified_by_landlord = {$verifiedSql},
                     verification_notes = :notes,
-                    verified_at = NOW(),
-                    payment_date = COALESCE(payment_date, CURRENT_DATE)
+                    verified_at = :verified_at,
+                    payment_date = COALESCE(payment_date, :pdate)
                     {$updatePaidSql}
                 WHERE id = :id
             ");
             $stmt->execute([
                 ':status' => $statusVal,
                 ':notes' => $finalNotes,
+                ':verified_at' => $verifiedAtManila,
+                ':pdate' => $todayManila,
                 ':id' => $paymentId
             ]);
 
@@ -241,13 +246,27 @@ try {
 
             $nextBillingInfo = null;
             if ($isApproved && $tenantId > 0 && !$autoArchived) {
-                $tRowStmt = $pdo->prepare("SELECT id, move_in_date, created_at FROM users WHERE id = :id LIMIT 1");
+                $tRowStmt = $pdo->prepare("
+                    SELECT u.id, u.move_in_date, u.created_at, COALESCE(un.monthly_rent, 0) AS monthly_rent,
+                           COALESCE((SELECT SUM(monthly_fee) FROM additional_spaces WHERE assigned_tenant_id = u.id AND status = 'occupied'), 0) AS additional_fee
+                    FROM users u
+                    LEFT JOIN units un ON u.unit_id = un.id
+                    WHERE u.id = :id
+                    LIMIT 1
+                ");
                 $tRowStmt->execute([':id' => $tenantId]);
                 $tRow = $tRowStmt->fetch(PDO::FETCH_ASSOC);
                 if ($tRow) {
+                    $tRow['total_monthly_rent'] = (float)($tRow['monthly_rent'] ?? 0) + (float)($tRow['additional_fee'] ?? 0);
                     $tPaysStmt = $pdo->prepare("SELECT payment_type, billing_cycle, due_date, amount_due, amount_paid, status FROM payments WHERE tenant_id = :tid ORDER BY billing_cycle DESC NULLS LAST, id DESC");
                     $tPaysStmt->execute([':tid' => $tenantId]);
                     $nextBillingInfo = TenantService::resolveTenantBillingState($tRow, $tPaysStmt->fetchAll(PDO::FETCH_ASSOC));
+                    if (!empty($nextBillingInfo['next_due_date'])) {
+                        try {
+                            $pdo->prepare("UPDATE users SET next_due_date = :nd WHERE id = :id")
+                                ->execute([':nd' => $nextBillingInfo['next_due_date'], ':id' => $tenantId]);
+                        } catch (Throwable $ndEx) {}
+                    }
                 }
             }
 
@@ -258,12 +277,17 @@ try {
                 'email_sent' => $emailSentOk ?? false,
                 'next_due_date' => $nextBillingInfo['next_due_date'] ?? null,
                 'next_due_display' => $nextBillingInfo['next_due_display'] ?? null,
+                'advance_credit' => $nextBillingInfo['advance_credit'] ?? 0.0,
+                'advance_credit_formatted' => $nextBillingInfo['advance_credit_formatted'] ?? '₱0.00',
+                'months_covered_by_credit' => $nextBillingInfo['months_covered_by_credit'] ?? 0,
+                'covered_until_display' => $nextBillingInfo['covered_until_display'] ?? null,
                 'payment' => [
                     'id' => $paymentId,
                     'status' => $statusVal,
                     'verified_by_landlord' => $verifiedFlag,
                     'verification_notes' => $finalNotes,
-                    'verified_at' => date('Y-m-d H:i:s')
+                    'verified_at' => $verifiedAtManila,
+                    'verified_at_formatted' => rcFormatManilaDateTime($verifiedAtManila)
                 ]
             ]);
             exit;
@@ -374,6 +398,9 @@ try {
                     }
                 }
 
+                $nowManila = date('Y-m-d H:i:s');
+                $todayManila = date('Y-m-d');
+
                 if ($existing) {
                     if ($existing['status'] === 'pending_setup') {
                         $pdo->rollBack();
@@ -385,11 +412,12 @@ try {
                         exit;
                     }
 
-                    // When uploading or re-uploading receipt, set status to pending review
+                    // When uploading or re-uploading receipt, set status to pending review with fresh Manila timestamp
                     $updateStmt = $pdo->prepare("
                         UPDATE payments 
                         SET amount_paid = :paid,
-                            payment_date = CURRENT_DATE,
+                            payment_date = :pdate,
+                            created_at = :created_at,
                             status = 'pending',
                             receipt_filename = COALESCE(:receipt, receipt_filename),
                             payment_method = :method,
@@ -401,6 +429,8 @@ try {
                     ");
                     $updateStmt->execute([
                         ':paid' => $amountPaid,
+                        ':pdate' => $todayManila,
+                        ':created_at' => $nowManila,
                         ':receipt' => $savedFilename,
                         ':method' => $paymentMethod,
                         ':cycle' => $billingCycle,
@@ -426,7 +456,7 @@ try {
                         INSERT INTO payments 
                             (tenant_id, unit_id, payment_type, billing_cycle, due_date, amount_due, amount_paid, payment_date, status, payment_method, receipt_filename, verified_by_landlord, created_at)
                         VALUES 
-                            (:tenant_id, :unit_id, :ptype, :cycle, :due_date, :due, :paid, CURRENT_DATE, 'pending', :method, :receipt, FALSE, NOW())
+                            (:tenant_id, :unit_id, :ptype, :cycle, :due_date, :due, :paid, :pdate, 'pending', :method, :receipt, FALSE, :created_at)
                     ");
                     $insertStmt->execute([
                         ':tenant_id' => $tenantId,
@@ -436,8 +466,10 @@ try {
                         ':due_date' => $computedDueDate,
                         ':due' => $amountDue,
                         ':paid' => $amountPaid,
+                        ':pdate' => $todayManila,
                         ':method' => $paymentMethod,
-                        ':receipt' => $savedFilename
+                        ':receipt' => $savedFilename,
+                        ':created_at' => $nowManila
                     ]);
                     $paymentId = (int)$pdo->lastInsertId();
                 }
@@ -465,8 +497,7 @@ try {
             $pTenantName = $pInfo['tenant_name'] ?? ($tenantUser['name'] ?? 'Tenant');
             $pUnitNum = $pInfo['unit_number'] ?: 'Unit';
             $pAmountStr = '₱' . number_format((float)($pInfo['amount_paid'] ?? $amountPaid), 2);
-            $pSubDateRaw = !empty($pInfo['payment_date']) ? $pInfo['payment_date'] : (!empty($pInfo['created_at']) ? $pInfo['created_at'] : 'now');
-            $pSubDate = date('M j, Y', strtotime($pSubDateRaw));
+            $pSubDate = rcFormatManilaDateTime(rcPickSubmissionTimestamp($pInfo['created_at'] ?? null, $pInfo['payment_date'] ?? null)) ?: date('M d, Y • g:i A');
 
             // Notify Landlords of submitted payment proof (strictly Tenant Rent Payment Submission)
             NotificationService::notifyLandlords(

@@ -11,6 +11,8 @@
         return '<div class="notif-icon-circle notif-icon-payment"><i data-lucide="receipt"></i></div>';
       case 'maintenance':
         return '<div class="notif-icon-circle notif-icon-maintenance"><i data-lucide="wrench"></i></div>';
+      case 'report':
+        return '<div class="notif-icon-circle notif-icon-announcement"><i data-lucide="file-text"></i></div>';
       case 'announcement':
         return '<div class="notif-icon-circle notif-icon-announcement"><i data-lucide="bell"></i></div>';
       case 'account':
@@ -99,6 +101,7 @@
                data-ref-type="${escapeHtml(n.reference_type || '')}"
                data-type="${escapeHtml(n.type || '')}"
                onclick="handleNotificationClick(event, ${n.id}, '${escapeHtml(n.link || '')}', '${escapeHtml(n.reference_id || '')}', '${escapeHtml(n.reference_type || '')}', '${escapeHtml(n.type || '')}')"
+               onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();handleNotificationClick(event, ${n.id}, '${escapeHtml(n.link || '')}', '${escapeHtml(n.reference_id || '')}', '${escapeHtml(n.reference_type || '')}', '${escapeHtml(n.type || '')}');}"
                role="button"
                tabindex="0">
             ${iconHtml}
@@ -216,7 +219,7 @@
     // 1. Landlord Dashboard
     if (typeof switchSection === 'function') {
       if (type === 'payment' || refType === 'payment_submitted' || refType === 'payment_pending' || link === 'sectionPayments') {
-        switchSection('sectionPayments');
+        switchSection('sectionPayments', document.getElementById('navPaymentVerification'));
         if (refId) {
           if (typeof window.openPaymentDetailsById === 'function') {
             window.openPaymentDetailsById(refId);
@@ -224,12 +227,18 @@
             const pId = parseInt(refId, 10);
             const found = (window.allPaymentsData || []).find(p => parseInt(p.id, 10) === pId);
             if (found) {
+              if (typeof switchPaymentTab === 'function') {
+                switchPaymentTab(String(found.status || '').toLowerCase() === 'pending' ? 'pending' : 'history');
+              }
               openPaymentDetailsModal(found);
             } else {
               fetch('api/payment_api.php?id=' + pId)
                 .then(r => r.json())
                 .then(res => {
                   if (res.status === 'success' && res.payment) {
+                    if (typeof switchPaymentTab === 'function') {
+                      switchPaymentTab(String(res.payment.status || '').toLowerCase() === 'pending' ? 'pending' : 'history');
+                    }
                     openPaymentDetailsModal(res.payment);
                   }
                 }).catch(() => {});
@@ -240,7 +249,7 @@
       }
 
       if (type === 'maintenance' || refType === 'ticket_open' || refType === 'ticket_created' || link === 'sectionTickets') {
-        switchSection('sectionTickets');
+        switchSection('sectionTickets', document.getElementById('navMaintenanceTickets'));
         if (refId) {
           if (typeof window.openTicketDetailsById === 'function') {
             window.openTicketDetailsById(refId);
@@ -264,23 +273,24 @@
       }
 
       if (type === 'report' || refType === 'report_submitted' || link === 'sectionReports') {
-        switchSection('sectionReports');
+        switchSection('sectionReports', document.getElementById('navTenantReports'));
         if (refId && typeof window.openReportDetailsById === 'function') {
           window.openReportDetailsById(refId);
         }
         return;
       }
 
-      if (link === 'sectionDirectory') switchSection('sectionDirectory');
+      if (link === 'sectionDirectory') switchSection('sectionDirectory', document.getElementById('navTenantDirectory'));
       else if (link === 'sectionProfile' && typeof openProfileView === 'function') openProfileView('accountInfo');
       else if (link) switchSection(link);
     }
     // 2. Tenant Portal
     else if (typeof switchTenantSection === 'function') {
-      if (link === 'tenantProfile' && typeof openProfileView === 'function') {
-        openProfileView('accountInfo');
-      } else if (type === 'report' || refType === 'report_reviewed' || link === 'tenantReport') {
-        switchTenantSection('tenantReport');
+      if (refType === 'unit_assignment' || link === 'tenantOverview') {
+        switchTenantSection('tenantOverview', document.getElementById('navTenantOverview'));
+      } else if (type === 'report' || String(refType || '').startsWith('report_') || link === 'tenantReport') {
+        switchTenantSection('tenantReport', document.getElementById('navTenantReport'));
+        if (typeof switchApprovalTab === 'function') switchApprovalTab('tracker');
         if (refId && typeof openTenantReportModal === 'function') {
           fetch('api/report_api.php?report_id=' + parseInt(refId, 10))
             .then(r => r.json())
@@ -290,8 +300,39 @@
               }
             }).catch(() => {});
         }
+      } else if (type === 'maintenance' || String(refType || '').startsWith('ticket_') || link === 'tenantMaintenance') {
+        switchTenantSection('tenantMaintenance', document.getElementById('navTenantMaintenance'));
+        if (typeof toggleMaintenanceTabs === 'function') toggleMaintenanceTabs('track');
+        if (refId && typeof openTenantTicketModal === 'function') {
+          fetch('api/ticket_api.php?id=' + parseInt(refId, 10))
+            .then(r => r.json())
+            .then(res => {
+              if (res.status === 'success' && res.ticket) {
+                openTenantTicketModal(res.ticket);
+              }
+            }).catch(() => {});
+        }
+      } else if (type === 'payment' || String(refType || '').startsWith('payment_') || refType === 'rent_configured' || link === 'tenantPayments') {
+        switchTenantSection('tenantPayments', document.getElementById('navTenantPayments'));
+        const openUploadTab = ['payment_overdue', 'payment_due_today', 'payment_upcoming', 'rent_configured'].includes(refType);
+        if (typeof switchPaymentTab === 'function') {
+          switchPaymentTab(openUploadTab ? 'upload' : 'tracker');
+        }
+        if (!openUploadTab && refId) {
+          setTimeout(() => {
+            const pRow = document.getElementById('tenant-payment-row-' + parseInt(refId, 10));
+            if (pRow) {
+              pRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              pRow.click();
+            }
+          }, 120);
+        }
+      } else if (link === 'tenantProfile' && typeof openProfileView === 'function') {
+        openProfileView('accountInfo');
       } else if (link) {
         switchTenantSection(link);
+      } else {
+        switchTenantSection('tenantOverview', document.getElementById('navTenantOverview'));
       }
     } else if (typeof openProfileView === 'function') {
       openProfileView('accountInfo');

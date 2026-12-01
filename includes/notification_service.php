@@ -519,10 +519,7 @@ class NotificationService
 
     /**
      * Send notification to all active Landlords / Owners
-     * STRICT RULE: The Owner/Admin notification bar should ONLY display notifications for:
-     *   1. Tenant Rent Payment Submission
-     *   2. Tenant Maintenance Ticket Submission
-     * All other notification events for Landlords are strictly blocked/ignored.
+     * Allows Owner events: Payment submissions, Maintenance tickets, and Tenant Reports.
      */
     public static function notifyLandlords(
         PDO $pdo,
@@ -534,11 +531,8 @@ class NotificationService
         ?string $referenceType = null,
         bool $sendEmail = true
     ): void {
-        // Strictly allow only Tenant Rent Payment Submissions and Tenant Maintenance Ticket Submissions
-        $isAllowedPayment = ($type === 'payment' && in_array($referenceType, ['payment_submitted', 'payment_pending', 'payment_proof'], true));
-        $isAllowedTicket  = ($type === 'maintenance' && in_array($referenceType, ['ticket_open', 'ticket_created'], true));
-        if (!$isAllowedPayment && !$isAllowedTicket) {
-            // Drop any other notification type for Landlord
+        $allowedTypes = ['payment', 'maintenance', 'report'];
+        if (!in_array($type, $allowedTypes, true)) {
             return;
         }
 
@@ -546,7 +540,6 @@ class NotificationService
         $landlords = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
         if (empty($landlords)) {
-            // Default to user id 1 if table is sparse
             self::create($pdo, 1, 'landlord', $type, $title, $message, $link, $referenceId, $referenceType, $sendEmail);
             return;
         }
@@ -618,8 +611,7 @@ class NotificationService
     }
 
     /**
-     * Fetch all notifications for a specific user, sorted newest first
-     * Strictly enforces owner-facing rule: Landlord receives ONLY payment and ticket submissions.
+     * Fetch all notifications strictly scoped to a specific user, sorted newest first.
      */
     public static function getForUser(PDO $pdo, int $userId, int $limit = 50): array
     {
@@ -632,12 +624,8 @@ class NotificationService
                 SELECT id, user_id, role, type, title, message, link, reference_id, reference_type, is_read, created_at
                 FROM notifications
                 WHERE user_id = :uid
-                  AND (
-                    (type = 'payment' AND reference_type IN ('payment_submitted', 'payment_pending', 'payment_proof') AND title = 'Tenant Rent Payment Submission')
-                    OR
-                    (type = 'maintenance' AND reference_type IN ('ticket_open', 'ticket_created') AND title = 'Tenant Maintenance Ticket Submission')
-                  )
-                ORDER BY created_at DESC
+                  AND type IN ('payment', 'maintenance', 'report')
+                ORDER BY created_at DESC, id DESC
                 LIMIT :lim
             ");
         } else {
@@ -645,7 +633,7 @@ class NotificationService
                 SELECT id, user_id, role, type, title, message, link, reference_id, reference_type, is_read, created_at
                 FROM notifications
                 WHERE user_id = :uid
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT :lim
             ");
         }
@@ -665,7 +653,7 @@ class NotificationService
     }
 
     /**
-     * Count unread notifications for a user (respects Landlord two-event filter)
+     * Count unread notifications strictly scoped to a user
      */
     public static function getUnreadCount(PDO $pdo, int $userId): int
     {
@@ -678,11 +666,7 @@ class NotificationService
                 SELECT COUNT(*) FROM notifications 
                 WHERE user_id = :uid 
                   AND is_read = FALSE
-                  AND (
-                    (type = 'payment' AND reference_type IN ('payment_submitted', 'payment_pending', 'payment_proof') AND title = 'Tenant Rent Payment Submission')
-                    OR
-                    (type = 'maintenance' AND reference_type IN ('ticket_open', 'ticket_created') AND title = 'Tenant Maintenance Ticket Submission')
-                  )
+                  AND type IN ('payment', 'maintenance', 'report')
             ");
         } else {
             $stmt = $pdo->prepare("SELECT COUNT(*) FROM notifications WHERE user_id = :uid AND is_read = FALSE");
@@ -706,7 +690,7 @@ class NotificationService
     }
 
     /**
-     * Mark all notifications as read for a user (respects Landlord filter)
+     * Mark all notifications as read strictly for a user
      */
     public static function markAllAsRead(PDO $pdo, int $userId): bool
     {
@@ -720,11 +704,7 @@ class NotificationService
                 SET is_read = TRUE, read_at = NOW() 
                 WHERE user_id = :uid 
                   AND is_read = FALSE
-                  AND (
-                    (type = 'payment' AND reference_type IN ('payment_submitted', 'payment_pending', 'payment_proof') AND title = 'Tenant Rent Payment Submission')
-                    OR
-                    (type = 'maintenance' AND reference_type IN ('ticket_open', 'ticket_created') AND title = 'Tenant Maintenance Ticket Submission')
-                  )
+                  AND type IN ('payment', 'maintenance', 'report')
             ");
         } else {
             $stmt = $pdo->prepare("
@@ -776,21 +756,15 @@ class NotificationService
         $today = date('Y-m-d');
 
         if ($role === 'landlord') {
-            // Remove any notifications not conforming to the 2 strictly allowed Owner events
+            // Remove any stray non-owner notification categories
             $cleanStmt = $pdo->prepare("
                 DELETE FROM notifications 
                 WHERE user_id = :uid 
-                  AND (
-                    title NOT IN ('Tenant Rent Payment Submission', 'Tenant Maintenance Ticket Submission')
-                    OR type NOT IN ('payment', 'maintenance')
-                    OR (type = 'payment' AND reference_type NOT IN ('payment_submitted', 'payment_pending', 'payment_proof'))
-                    OR (type = 'maintenance' AND reference_type NOT IN ('ticket_open', 'ticket_created'))
-                  )
+                  AND type NOT IN ('payment', 'maintenance', 'report')
             ");
             $cleanStmt->execute([':uid' => $userId]);
 
             // 1. Sync pending payments needing verification
-            // Required display: Tenant's name, apartment/unit number, amount paid, payment submission date
             $pendingPaymentsStmt = $pdo->query("
                 SELECT p.id, p.billing_cycle, p.amount_paid, p.payment_date, p.created_at, 
                        u.name as tenant_name, un.unit_number
@@ -798,6 +772,8 @@ class NotificationService
                 JOIN users u ON p.tenant_id = u.id
                 LEFT JOIN units un ON p.unit_id = un.id
                 WHERE p.status = 'pending'
+                  AND (u.is_archived = FALSE OR u.is_archived IS NULL)
+                  AND u.deleted_at IS NULL
             ");
             while ($p = $pendingPaymentsStmt->fetch(PDO::FETCH_ASSOC)) {
                 $tenantName = $p['tenant_name'] ?? 'Tenant';
@@ -816,18 +792,19 @@ class NotificationService
                     'sectionPayments',
                     (int)$p['id'],
                     'payment_submitted',
-                    false // do not email on routine in-app sync
+                    false
                 );
             }
 
-            // 2. Sync open maintenance tickets
-            // Required display: Tenant's name, apartment/unit number, ticket subject, submission date
+            // 2. Sync open/pending maintenance tickets
             $openTicketsStmt = $pdo->query("
                 SELECT mt.id, mt.title, mt.created_at, u.name as tenant_name, un.unit_number
                 FROM maintenance_tickets mt
                 JOIN users u ON mt.tenant_id = u.id
                 LEFT JOIN units un ON mt.unit_id = un.id
-                WHERE mt.status = 'open'
+                WHERE LOWER(TRIM(mt.status)) IN ('open', 'pending')
+                  AND (u.is_archived = FALSE OR u.is_archived IS NULL)
+                  AND u.deleted_at IS NULL
             ");
             while ($t = $openTicketsStmt->fetch(PDO::FETCH_ASSOC)) {
                 $tenantName = $t['tenant_name'] ?? 'Tenant';
@@ -846,9 +823,43 @@ class NotificationService
                     'sectionTickets',
                     (int)$t['id'],
                     'ticket_open',
-                    false // do not email on routine in-app sync
+                    false
                 );
             }
+
+            // 3. Sync pending tenant reports
+            try {
+                $openReportsStmt = $pdo->query("
+                    SELECT tr.id, tr.category, tr.subject, tr.created_at, u.name as tenant_name, un.unit_number
+                    FROM tenant_reports tr
+                    JOIN users u ON tr.tenant_id = u.id
+                    LEFT JOIN units un ON tr.unit_id = un.id
+                    WHERE LOWER(TRIM(tr.status)) = 'pending'
+                      AND (u.is_archived = FALSE OR u.is_archived IS NULL)
+                      AND u.deleted_at IS NULL
+                ");
+                while ($rep = $openReportsStmt->fetch(PDO::FETCH_ASSOC)) {
+                    $tenantName = $rep['tenant_name'] ?? 'Tenant';
+                    $unitNum = $rep['unit_number'] ?: 'Unit';
+                    $category = $rep['category'] ?? 'General Report';
+                    $subject = $rep['subject'] ?? 'Tenant Report';
+                    $subDateRaw = !empty($rep['created_at']) ? $rep['created_at'] : 'now';
+                    $subDate = date('M j, Y', strtotime($subDateRaw));
+
+                    self::create(
+                        $pdo,
+                        $userId,
+                        'landlord',
+                        'report',
+                        'New Tenant General Report',
+                        "Tenant: {$tenantName} • Unit: {$unitNum} • Category: {$category} • Subject: {$subject} • Submitted: {$subDate}",
+                        'sectionReports',
+                        (int)$rep['id'],
+                        'report_submitted',
+                        false
+                    );
+                }
+            } catch (Throwable $repSyncEx) {}
         } elseif ($role === 'tenant') {
             // 1. Check unit assignment welcome
             if (!empty($user['unit_id'])) {
@@ -863,40 +874,61 @@ class NotificationService
                         'account',
                         'Unit Assignment Confirmed',
                         "You are assigned to {$unitRow['unit_number']} with a monthly rent of ₱" . number_format((float)$unitRow['monthly_rent'], 2) . ".",
-                        'tenantProfile',
+                        'tenantOverview',
                         (int)$user['unit_id'],
                         'unit_assignment',
-                        false // do not email on routine in-app sync
+                        false
                     );
                 }
             }
 
-            // 2. Check tenant payment records & due dates
+            // 2. Check tenant payment records & due dates strictly for this tenant
             $paymentsStmt = $pdo->prepare("
-                SELECT id, billing_cycle, due_date, amount_due, amount_paid, status, verification_notes
+                SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status, verification_notes
                 FROM payments
                 WHERE tenant_id = :tid
-                ORDER BY billing_cycle DESC
+                ORDER BY billing_cycle DESC, id DESC
             ");
             $paymentsStmt->execute([':tid' => $userId]);
-            while ($p = $paymentsStmt->fetch(PDO::FETCH_ASSOC)) {
-                $month = date('F Y', strtotime($p['billing_cycle']));
-                $dueDate = $p['due_date'];
+            $tenantPays = $paymentsStmt->fetchAll(PDO::FETCH_ASSOC);
 
-                if ($p['status'] === 'approved') {
+            $totDue = 0.0;
+            $totPaid = 0.0;
+            foreach ($tenantPays as $tp) {
+                $tpStatus = strtolower(trim((string)($tp['status'] ?? '')));
+                $tpType = strtolower(trim((string)($tp['payment_type'] ?? 'rent')));
+                if ($tpStatus !== 'pending_setup') {
+                    if ($tpType !== 'advance payment') $totDue += (float)($tp['amount_due'] ?? 0);
+                    if ($tpStatus === 'approved') {
+                        $totPaid += ((float)($tp['amount_paid'] ?? 0) > 0 ? (float)$tp['amount_paid'] : (float)($tp['amount_due'] ?? 0));
+                    }
+                }
+            }
+            $netBal = round($totDue - $totPaid, 2);
+
+            foreach ($tenantPays as $p) {
+                $pTypeRaw = (string)($p['payment_type'] ?? 'Rent');
+                $pTypeLower = strtolower(trim($pTypeRaw));
+                $month = !empty($p['billing_cycle']) ? date('F Y', strtotime((string)$p['billing_cycle'])) : 'Current Cycle';
+                $dueDate = !empty($p['due_date']) ? date('Y-m-d', strtotime((string)$p['due_date'])) : '';
+                $pStatus = strtolower(trim((string)($p['status'] ?? '')));
+                $amtDue = (float)($p['amount_due'] ?? 0);
+                $amtPaid = (float)($p['amount_paid'] ?? 0);
+
+                if ($pStatus === 'approved') {
                     self::create(
                         $pdo,
                         $userId,
                         'tenant',
                         'payment',
                         'Payment Proof Verified',
-                        "Your payment proof for {$month} has been verified and approved by the owner.",
-                        'tenantProfile',
+                        "Your {$pTypeRaw} payment for {$month} has been verified and approved by the owner.",
+                        'tenantPayments',
                         (int)$p['id'],
                         'payment_approved',
                         false
                     );
-                } elseif ($p['status'] === 'rejected') {
+                } elseif ($pStatus === 'rejected') {
                     $notes = !empty($p['verification_notes']) ? ' (' . $p['verification_notes'] . ')' : '';
                     self::create(
                         $pdo,
@@ -904,14 +936,14 @@ class NotificationService
                         'tenant',
                         'payment',
                         'Payment Proof Rejected',
-                        "Your payment proof for {$month} was rejected{$notes}. Please check payment details and re-submit.",
-                        'tenantProfile',
+                        "Your {$pTypeRaw} payment for {$month} was rejected{$notes}. Please check payment details and re-submit.",
+                        'tenantPayments',
                         (int)$p['id'],
                         'payment_rejected',
                         false
                     );
-                } elseif ($p['status'] === 'pending') {
-                    if ($today > $dueDate && (float)$p['amount_paid'] <= 0) {
+                } elseif ($netBal > 0.01 && $pTypeLower !== 'advance payment' && in_array($pStatus, ['unpaid', 'overdue'], true) && ($amtDue - $amtPaid) > 0.01 && $dueDate !== '') {
+                    if ($today > $dueDate) {
                         self::create(
                             $pdo,
                             $userId,
@@ -919,20 +951,20 @@ class NotificationService
                             'payment',
                             'Rental Payment Overdue',
                             "Your rental payment for {$month} is overdue. Please submit your payment receipt.",
-                            'tenantProfile',
+                            'tenantPayments',
                             (int)$p['id'],
                             'payment_overdue',
                             false
                         );
-                    } elseif ($today === $dueDate && (float)$p['amount_paid'] <= 0) {
+                    } elseif ($today === $dueDate) {
                         self::create(
                             $pdo,
                             $userId,
                             'tenant',
                             'payment',
                             'Rental Payment Due Today',
-                            "Your rental payment for {$month} (₱" . number_format((float)$p['amount_due'], 2) . ") is due today.",
-                            'tenantProfile',
+                            "Your rental payment for {$month} (₱" . number_format($amtDue, 2) . ") is due today.",
+                            'tenantPayments',
                             (int)$p['id'],
                             'payment_due_today',
                             false
@@ -945,7 +977,7 @@ class NotificationService
                             'payment',
                             'Upcoming Rental Payment Due',
                             "Your rental payment for {$month} is due on " . date('F j, Y', strtotime($dueDate)) . ".",
-                            'tenantProfile',
+                            'tenantPayments',
                             (int)$p['id'],
                             'payment_upcoming',
                             false
@@ -954,7 +986,7 @@ class NotificationService
                 }
             }
 
-            // 3. Check maintenance tickets for this tenant
+            // 3. Check maintenance tickets strictly for this tenant (all normalized DB statuses)
             $ticketsStmt = $pdo->prepare("
                 SELECT id, title, status, resolution_notes
                 FROM maintenance_tickets
@@ -963,34 +995,64 @@ class NotificationService
             ");
             $ticketsStmt->execute([':tid' => $userId]);
             while ($t = $ticketsStmt->fetch(PDO::FETCH_ASSOC)) {
-                if ($t['status'] === 'resolved') {
+                $tStatusLower = strtolower(trim((string)($t['status'] ?? '')));
+                if (in_array($tStatusLower, ['done', 'resolved', 'closed', 'completed'], true)) {
                     self::create(
                         $pdo,
                         $userId,
                         'tenant',
                         'maintenance',
                         'Maintenance Request Resolved',
-                        "Your maintenance request #{$t['id']} ('{$t['title']}') is now marked as Resolved.",
-                        'tenantProfile',
+                        "Your maintenance request #{$t['id']} ('{$t['title']}') is now marked as Done.",
+                        'tenantMaintenance',
                         (int)$t['id'],
                         'ticket_resolved',
                         false
                     );
-                } elseif ($t['status'] === 'in_progress') {
+                } elseif (in_array($tStatusLower, ['on-going', 'ongoing', 'in_progress'], true)) {
                     self::create(
                         $pdo,
                         $userId,
                         'tenant',
                         'maintenance',
                         'Maintenance In Progress',
-                        "The owner has updated ticket #{$t['id']} ('{$t['title']}'). Work is currently in progress.",
-                        'tenantProfile',
+                        "The owner has updated ticket #{$t['id']} ('{$t['title']}'). Work is currently On-Going.",
+                        'tenantMaintenance',
                         (int)$t['id'],
                         'ticket_in_progress',
                         false
                     );
                 }
             }
+
+            // 4. Check reviewed tenant reports strictly for this tenant
+            try {
+                $repStmt = $pdo->prepare("
+                    SELECT id, subject, status, owner_remarks
+                    FROM tenant_reports
+                    WHERE tenant_id = :tid
+                      AND LOWER(TRIM(status)) != 'pending'
+                    ORDER BY id DESC
+                ");
+                $repStmt->execute([':tid' => $userId]);
+                while ($rep = $repStmt->fetch(PDO::FETCH_ASSOC)) {
+                    $repStatus = trim((string)($rep['status'] ?? 'Reviewed'));
+                    $repCode = '#GR-' . str_pad((string)$rep['id'], 4, '0', STR_PAD_LEFT);
+                    $remSuffix = !empty($rep['owner_remarks']) ? ' Owner remarks: ' . $rep['owner_remarks'] : '';
+                    self::create(
+                        $pdo,
+                        $userId,
+                        'tenant',
+                        'report',
+                        "Report {$repCode} {$repStatus}",
+                        "Your report {$repCode} ('{$rep['subject']}') has been marked as {$repStatus}.{$remSuffix}",
+                        'tenantReport',
+                        (int)$rep['id'],
+                        'report_' . strtolower($repStatus),
+                        false
+                    );
+                }
+            } catch (Throwable $repTenantEx) {}
         }
     }
 }

@@ -43,7 +43,7 @@ function ensureTenantReportsTable(PDO $pdo): void
                 category VARCHAR(80) NOT NULL,
                 subject VARCHAR(180) NOT NULL,
                 details TEXT NOT NULL,
-                attachment_path VARCHAR(1000) NULL DEFAULT NULL,
+                attachment_path TEXT NULL DEFAULT NULL,
                 status VARCHAR(30) NOT NULL DEFAULT 'Pending',
                 owner_remarks TEXT NULL DEFAULT NULL,
                 reviewed_by INT NULL DEFAULT NULL,
@@ -58,6 +58,9 @@ function ensureTenantReportsTable(PDO $pdo): void
         $pdo->exec("CREATE INDEX IF NOT EXISTS idx_tr_unit ON tenant_reports (unit_id)");
         $pdo->exec("CREATE INDEX IF NOT EXISTS idx_tr_status ON tenant_reports (status)");
         $pdo->exec("CREATE INDEX IF NOT EXISTS idx_tr_created ON tenant_reports (created_at)");
+        try {
+            $pdo->exec("ALTER TABLE tenant_reports ALTER COLUMN attachment_path TYPE TEXT");
+        } catch (Throwable $altEx) {}
     } catch (Throwable $e) {}
 }
 
@@ -111,7 +114,7 @@ try {
 
             if (!$reportRow) {
                 http_response_code(404);
-                echo json_encode(['status' => 'error', 'message' => 'General report not found.']);
+                echo json_encode(['status' => 'error', 'message' => 'General request not found.']);
                 exit;
             }
 
@@ -136,8 +139,8 @@ try {
                 ':id'            => $reportId,
             ]);
 
-            $notifTitle = "General Report {$statusToSave}";
-            $notifMsg = "Your report #GR-" . str_pad((string)$reportId, 4, '0', STR_PAD_LEFT)
+            $notifTitle = "General Request {$statusToSave}";
+            $notifMsg = "Your request #GR-" . str_pad((string)$reportId, 4, '0', STR_PAD_LEFT)
                 . " ('{$reportRow['subject']}') has been marked as {$statusToSave}.";
             if (!empty($remarksToSave)) {
                 $notifMsg .= " Owner remarks: {$remarksToSave}";
@@ -200,7 +203,7 @@ try {
 
             echo json_encode([
                 'status'     => 'success',
-                'message'    => "Report #GR-" . str_pad((string)$reportId, 4, '0', STR_PAD_LEFT) . " marked as {$statusToSave}.",
+                'message'    => "Request #GR-" . str_pad((string)$reportId, 4, '0', STR_PAD_LEFT) . " marked as {$statusToSave}.",
                 'email_sent' => $emailSent,
                 'report'     => $updatedRow,
             ]);
@@ -232,14 +235,15 @@ try {
             exit;
         }
 
-        // Enforce unpaid balance restriction: tenants with unpaid balances cannot submit reports
+        // Enforce unified owed-balance check: allow submission whenever actualOwed <= 0 (including settled ₱0.00 or +₱ advance credit)
         require_once __DIR__ . '/../includes/tenant_service.php';
         $settlementCheck = TenantService::checkTenantSettlement($pdo, $tenantId);
-        if (!$settlementCheck['is_settled'] && ($settlementCheck['unpaid_count'] > 0 || $settlementCheck['unpaid_balance'] > 0.01)) {
+        $actualOwed = max(0.0, round((float)($settlementCheck['total_amount_due'] ?? 0.0) - (float)($settlementCheck['total_amount_paid'] ?? 0.0), 2));
+        if ($actualOwed > 0.01) {
             http_response_code(403);
             echo json_encode([
                 'status'  => 'error',
-                'message' => 'Cannot submit reports: Outstanding balances must be settled first.'
+                'message' => 'Cannot submit requests: Outstanding balances must be settled first.'
             ]);
             exit;
         }
@@ -332,7 +336,7 @@ try {
             $seenUploadKeys[$dedupKey] = true;
             $safeFilename = 'report_' . $tenantId . '_' . time() . '_' . bin2hex(random_bytes(6)) . '.' . $ext;
 
-            // Upload directly to Supabase Storage bucket 'reports' via REST API, with local uploads/reports fallback
+            // Upload directly to Supabase Storage bucket 'reports' via REST API, with durable DB media_files + local fallback
             $publicDocUrl = function_exists('uploadToSupabaseStorage')
                 ? uploadToSupabaseStorage($fileItem['tmp_name'], $safeFilename, 'reports')
                 : false;
@@ -344,8 +348,13 @@ try {
                     @mkdir($localDir, 0755, true);
                 }
                 $localDest = $localDir . '/' . $safeFilename;
-                if (@move_uploaded_file($fileItem['tmp_name'], $localDest) || @copy($fileItem['tmp_name'], $localDest)) {
-                    $savedAttachments[] = 'uploads/reports/' . $safeFilename;
+                $rawBytes = @file_get_contents($fileItem['tmp_name']);
+                $dbSaved = ($rawBytes !== false && function_exists('persistUploadedMediaToDatabase'))
+                    ? persistUploadedMediaToDatabase('reports', $safeFilename, (string)$mime, $rawBytes)
+                    : false;
+                $diskSaved = (@move_uploaded_file($fileItem['tmp_name'], $localDest) || @copy($fileItem['tmp_name'], $localDest));
+                if ($dbSaved || $diskSaved) {
+                    $savedAttachments[] = 'api/media.php?path=' . rawurlencode('reports/' . $safeFilename);
                 }
             }
         }
@@ -353,13 +362,16 @@ try {
             finfo_close($finfo);
         }
 
-        $attachmentPathStr = !empty($savedAttachments) ? implode(',', $savedAttachments) : null;
+        $attachmentPathStr = !empty($savedAttachments)
+            ? (count($savedAttachments) > 1 ? json_encode(array_values($savedAttachments), JSON_UNESCAPED_SLASHES) : $savedAttachments[0])
+            : null;
+        $nowManila = date('Y-m-d H:i:s');
 
         $insStmt = $pdo->prepare("
             INSERT INTO tenant_reports
                 (tenant_id, unit_id, category, subject, details, attachment_path, status, created_at)
             VALUES
-                (:tenant_id, :unit_id, :category, :subject, :details, :attachment_path, 'Pending', NOW())
+                (:tenant_id, :unit_id, :category, :subject, :details, :attachment_path, 'Pending', :created_at)
         ");
         $insStmt->execute([
             ':tenant_id'       => $tenantId,
@@ -368,6 +380,7 @@ try {
             ':subject'         => $subject,
             ':details'         => $details,
             ':attachment_path' => $attachmentPathStr,
+            ':created_at'      => $nowManila,
         ]);
 
         $newId = (int)$pdo->lastInsertId();
@@ -381,7 +394,7 @@ try {
         NotificationService::notifyLandlords(
             $pdo,
             'report',
-            'New Tenant General Report',
+            'New Tenant General Request',
             "Tenant: {$tenantName} • Unit: {$tUnitNum} • Category: {$category} • Subject: {$subject} • Submitted: {$subDate}",
             'sectionReports',
             $newId,
@@ -403,7 +416,7 @@ try {
         echo json_encode([
             'status'  => 'success',
             'success' => true,
-            'message' => 'General report #GR-' . str_pad((string)$newId, 4, '0', STR_PAD_LEFT) . ' submitted successfully.',
+            'message' => 'General request #GR-' . str_pad((string)$newId, 4, '0', STR_PAD_LEFT) . ' submitted successfully.',
             'report'  => $createdRow,
         ]);
         exit;

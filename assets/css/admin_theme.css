@@ -400,9 +400,9 @@ body.admin-warm-theme .top-nav-bar {
   background: linear-gradient(180deg, #BC9A61 0%, #A9864E 100%);
   box-shadow: 0 4px 16px rgba(86, 56, 14, 0.22);
   display: grid;
-  grid-template-columns: 1fr minmax(220px, 460px) 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 460px) minmax(0, 1fr);
   align-items: center;
-  gap: 18px;
+  gap: 16px;
   overflow: visible !important;
 }
 
@@ -441,7 +441,9 @@ body.admin-warm-theme .mobile-brand-chip {
 body.admin-warm-theme .top-nav-search-wrap {
   position: relative;
   width: 100%;
+  max-width: 460px;
   min-width: 0;
+  margin: 0 auto;
   justify-self: center;
 }
 
@@ -522,6 +524,7 @@ body.admin-warm-theme .global-search-dropdown {
   top: calc(100% + 8px);
   left: 0;
   right: 0;
+  width: 100%;
   background: var(--tr-white-cream);
   border: 1px solid var(--tr-warm-beige);
   border-radius: 14px;
@@ -1419,7 +1422,7 @@ body.admin-warm-theme .clay-toast {
     height: auto;
     min-height: 70px;
     padding: 12px 20px;
-    grid-template-columns: auto minmax(180px, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 420px) minmax(0, 1fr);
     gap: 12px;
   }
   body.admin-warm-theme .mobile-menu-trigger {
@@ -1445,9 +1448,40 @@ body.admin-warm-theme .clay-toast {
   }
 }
 
+@media (max-width: 768px) {
+  body.admin-warm-theme .top-nav-bar {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    padding: 10px 16px 12px;
+    gap: 10px;
+  }
+  body.admin-warm-theme .top-nav-left-slot {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  body.admin-warm-theme .top-nav-right {
+    grid-column: 2;
+    grid-row: 1;
+    gap: 10px;
+  }
+  body.admin-warm-theme .top-nav-search-wrap {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-width: 100%;
+  }
+  body.admin-warm-theme .notification-dropdown-panel {
+    position: fixed !important;
+    top: 66px !important;
+    left: 12px !important;
+    right: 12px !important;
+    width: auto !important;
+    max-width: none !important;
+  }
+}
+
 @media (max-width: 640px) {
   body.admin-warm-theme .top-nav-bar {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr);
     grid-template-rows: auto auto;
     padding: 10px 16px 12px;
     gap: 10px;

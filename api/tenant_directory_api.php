@@ -208,7 +208,13 @@ try {
             $pRentStmt->execute([':tid' => $tId]);
             $latestRent = $pRentStmt->fetch(PDO::FETCH_ASSOC);
 
-            // Resolve real-time Next Due Date (automatically advancing to next billing cycle when current cycle is paid & verified)
+            // Resolve real-time Next Due Date & Advance Credit Balance (including recurring add-ons)
+            $extraSpacesStmt = $pdo->prepare("SELECT COALESCE(SUM(monthly_fee), 0) FROM additional_spaces WHERE assigned_tenant_id = :tid AND status = 'occupied'");
+            $extraSpacesStmt->execute([':tid' => $tId]);
+            $extraSpacesFee = (float)($extraSpacesStmt->fetchColumn() ?: 0.0);
+            $tenant['additional_fee'] = $extraSpacesFee;
+            $tenant['total_monthly_rent'] = (float)($tenant['monthly_rent'] ?? 0.0) + $extraSpacesFee;
+
             $pAllStmt = $pdo->prepare("
                 SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status
                 FROM payments
@@ -216,15 +222,28 @@ try {
                 ORDER BY billing_cycle DESC NULLS LAST, id DESC
             ");
             $pAllStmt->execute([':tid' => $tId]);
+            $allTenantPays = $pAllStmt->fetchAll(PDO::FETCH_ASSOC);
             $settlement = TenantService::checkTenantSettlement($pdo, $tId);
             $tenant['is_paid_up'] = (bool)($settlement['is_settled'] ?? false);
             $tenant['overdue_days'] = (int)($settlement['overdue_days'] ?? 0);
             $tenant['settlement'] = $settlement;
 
-            $billingState = TenantService::resolveTenantBillingState($tenant, $pAllStmt->fetchAll(PDO::FETCH_ASSOC));
+            $billingState = TenantService::resolveTenantBillingState($tenant, $allTenantPays);
             $tenant['next_due_date'] = $billingState['next_due_date'];
             $tenant['next_due_date_formatted'] = $billingState['next_due_display'];
             $tenant['is_paid_and_advanced'] = $billingState['is_paid_and_advanced'];
+            $tenant['advance_credit'] = $billingState['advance_credit'];
+            $tenant['advance_credit_formatted'] = $billingState['advance_credit_formatted'];
+            $tenant['is_credit_balance'] = $billingState['is_credit_balance'];
+            $tenant['months_covered_by_credit'] = $billingState['months_covered_by_credit'];
+            $tenant['covered_until_display'] = $billingState['covered_until_display'];
+            $tenant['net_balance'] = $billingState['net_balance'];
+            if (!empty($billingState['next_due_date'])) {
+                try {
+                    $pdo->prepare("UPDATE users SET next_due_date = :nd WHERE id = :id")
+                        ->execute([':nd' => $billingState['next_due_date'], ':id' => $tId]);
+                } catch (Throwable $ndSyncEx) {}
+            }
 
             // Fetch Deposit payment record
             $pDepStmt = $pdo->prepare("
@@ -389,8 +408,8 @@ try {
             foreach ($payments as &$p) {
                 $p['billing_cycle_formatted'] = !empty($p['billing_cycle']) ? date('F Y', strtotime($p['billing_cycle'])) : ($p['payment_type'] ?: 'Billing Cycle');
                 $p['due_date_formatted'] = !empty($p['due_date']) ? date('M j, Y', strtotime($p['due_date'])) : 'N/A';
-                $p['payment_date_formatted'] = !empty($p['payment_date']) ? date('M j, Y', strtotime($p['payment_date'])) : 'Pending';
-                $p['verified_at_formatted'] = !empty($p['verified_at']) ? date('M j, Y g:i A', strtotime($p['verified_at'])) : null;
+                $p['payment_date_formatted'] = rcFormatManilaDateTime(rcPickSubmissionTimestamp($p['created_at'] ?? null, $p['payment_date'] ?? null)) ?: 'Pending';
+                $p['verified_at_formatted'] = rcFormatManilaDateTime($p['verified_at'] ?? null) ?: null;
                 $p['amount_due_formatted'] = '₱' . number_format((float)$p['amount_due'], 2);
                 $p['amount_paid_formatted'] = '₱' . number_format((float)$p['amount_paid'], 2);
                 $p['unit_label'] = $p['payment_unit_number'] ?: ($tenant['archived_unit_number'] ?: 'Unit');
@@ -498,11 +517,26 @@ try {
         }
 
         $unpaidMovedOutTenants = [];
+        $listAllPaysStmt = $pdo->prepare("SELECT id, payment_type, billing_cycle, due_date, amount_due, amount_paid, status FROM payments WHERE tenant_id = :tid ORDER BY billing_cycle DESC NULLS LAST, id DESC");
+        $listExtraFeeStmt = $pdo->prepare("SELECT COALESCE(SUM(monthly_fee), 0) FROM additional_spaces WHERE assigned_tenant_id = :tid AND status = 'occupied'");
         foreach ($allTenants as $t) {
             $uId = (int)($t['unit_id'] ?? 0);
             $tId = (int)$t['id'];
             $settlement = TenantService::checkTenantSettlement($pdo, $tId);
             $isPaidUp = (bool)($settlement['is_settled'] ?? false);
+
+            $listExtraFeeStmt->execute([':tid' => $tId]);
+            $tExtraFee = (float)($listExtraFeeStmt->fetchColumn() ?: 0.0);
+            $listAllPaysStmt->execute([':tid' => $tId]);
+            $tPaysList = $listAllPaysStmt->fetchAll(PDO::FETCH_ASSOC);
+            $tBillingInput = [
+                'id' => $tId,
+                'move_in_date' => $t['move_in_date'] ?: date('Y-m-d', strtotime($t['created_at'])),
+                'monthly_rent' => (float)$t['monthly_rent'],
+                'additional_fee' => $tExtraFee,
+                'total_monthly_rent' => (float)$t['monthly_rent'] + $tExtraFee,
+            ];
+            $tBillingState = TenantService::resolveTenantBillingState($tBillingInput, $tPaysList);
 
             $rawVStatus = strtolower(trim((string)($t['verification_status'] ?? 'unverified')));
             $isVerifiedTenant = filter_var($t['is_verified'] ?? false, FILTER_VALIDATE_BOOLEAN) && ($rawVStatus === 'verified');
@@ -512,6 +546,16 @@ try {
                 'unit_id'                        => $uId,
                 'unit_number'                    => $t['unit_number'],
                 'monthly_rent'                   => (float)$t['monthly_rent'],
+                'additional_fee'                 => $tExtraFee,
+                'total_monthly_rent'             => $tBillingInput['total_monthly_rent'],
+                'next_due_date'                  => $tBillingState['next_due_date'],
+                'next_due_date_formatted'        => $tBillingState['next_due_display'],
+                'is_paid_and_advanced'           => $tBillingState['is_paid_and_advanced'],
+                'advance_credit'                 => $tBillingState['advance_credit'],
+                'advance_credit_formatted'       => $tBillingState['advance_credit_formatted'],
+                'is_credit_balance'              => $tBillingState['is_credit_balance'],
+                'months_covered_by_credit'       => $tBillingState['months_covered_by_credit'],
+                'covered_until_display'          => $tBillingState['covered_until_display'],
                 'name'                           => $t['name'],
                 'username'                       => $t['username'],
                 'email'                          => $t['email'],
